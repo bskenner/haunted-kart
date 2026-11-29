@@ -17,15 +17,16 @@ O kart do jogador não se alinha automaticamente às curvas: a direção muda so
 
 ## Controles dos menus
 
-- **Setas:** mover o foco, escolher personagens e ajustar opções.
-- **Enter / Espaço:** confirmar o botão ou a opção em foco.
+- **Título:** o foco começa em **Jogar**; use ↑/↓ para percorrer as ações e opções. Em uma opção, ←/→ altera o valor e ↑/↓ sai dela. Enter ou Espaço em Jogar abre a escolha de personagem.
+- **Personagem:** o foco começa em **Correr**; as setas laterais escolhem o monstro, ↑/↓ mudam o foco (incluindo as configurações) e Enter/Espaço inicia a corrida.
+- **Pausa e resultados:** ↑/↓ percorrem as ações, Enter/Espaço confirma e o foco começa em **Continuar** ou **Correr de novo**.
 - **Esc:** voltar ou fechar a tela atual.
 
 Os menus cabem na tela, sem precisar rolar a página, nos tamanhos comuns de computador e no celular deitado.
 
 ## Opções
 
-- **Dificuldade dos adversários:** Normal (padrão) ou Berserk (nível difícil, um pouco mais puxado que o antigo Difícil).
+- **Dificuldade dos adversários:** Normal (padrão) ou Berserk (nível difícil).
 - **Velocidade do motor:** Normal ou Turbo, independente da dificuldade. Vale para todos os karts.
 
 O áudio é criado por síntese no navegador e começa após a primeira interação. Os níveis de música e efeitos, incluindo o motor, seguem os controles de volume e o botão de silêncio.
