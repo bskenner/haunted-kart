@@ -18,6 +18,13 @@ function hasWebGL() {
 }
 
 const firstId: number = CHARACTERS[0]?.id ?? 0;
+const MENU_FOCUSABLE = 'button:not([disabled]), select:not([disabled]), input:not([disabled])';
+
+function menuFocusableItems(surface: HTMLElement | null) {
+  return surface
+    ? Array.from(surface.querySelectorAll<HTMLElement>(MENU_FOCUSABLE)).filter(el => el.getClientRects().length > 0)
+    : [];
+}
 
 function preferredRenderDpr() {
   if (typeof window === 'undefined') return 1;
@@ -98,17 +105,18 @@ export default function HauntedKart() {
     return () => { window.removeEventListener('pointerdown', unlock); window.removeEventListener('keydown', unlock); };
   }, []);
   useEffect(() => {
-    if (phase === 'race' && !paused && !help) return;
     const frame = requestAnimationFrame(() => {
+      if (phase === 'race' && !paused && !help) {
+        const canvas = document.querySelector<HTMLElement>('canvas');
+        if (canvas) { canvas.tabIndex = 0; canvas.focus({ preventScroll: true }); }
+        return;
+      }
       const selector = help ? '[data-menu-surface="help"]' : '[data-menu-surface]';
       const surface = document.querySelector<HTMLElement>(selector);
       const active = document.activeElement;
       if (surface && active instanceof HTMLElement && surface.contains(active)) return;
-      const candidates = surface
-        ? Array.from(surface.querySelectorAll<HTMLElement>('button:not([disabled]), select:not([disabled]), input:not([disabled])'))
-          .filter(el => el.getClientRects().length > 0)
-        : [];
-      const preferred = surface?.querySelector<HTMLElement>('[data-testid="button-resume"]');
+      const candidates = menuFocusableItems(surface);
+      const preferred = surface?.querySelector<HTMLElement>('[data-menu-primary]');
       (preferred ?? candidates[0])?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(frame);
@@ -118,6 +126,7 @@ export default function HauntedKart() {
       const target = e.target instanceof HTMLElement ? e.target : null;
       const menuOpen = help || phase !== 'race' || pausedRef.current;
       if (e.code === 'Escape' && !e.repeat) {
+        e.preventDefault();
         if (help) closeHelp();
         else if (phase === 'select') setPhase('title');
         else if (phase === 'results') toMenu();
@@ -126,6 +135,7 @@ export default function HauntedKart() {
         return;
       }
       if (e.code === 'KeyP' && !e.repeat && phase === 'race' && !help) {
+        e.preventDefault();
         setPause(!pausedRef.current);
         return;
       }
@@ -134,50 +144,67 @@ export default function HauntedKart() {
         if (!e.repeat && (e.code === 'Space' || e.code === 'KeyE')) useItem(raceRef.current);
         return;
       }
-      if (e.repeat) return;
 
       if (e.code.startsWith('Arrow')) {
-        if (target instanceof HTMLSelectElement) {
-          if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
-            const direction = e.code === 'ArrowRight' ? 1 : -1;
-            const select = target;
-            const next = (select.selectedIndex + direction + select.options.length) % select.options.length;
-            e.preventDefault();
-            if (next !== select.selectedIndex) {
-              select.selectedIndex = next;
-              select.dispatchEvent(new Event('change', { bubbles: true }));
-            }
+        if (target instanceof HTMLSelectElement && (e.code === 'ArrowLeft' || e.code === 'ArrowRight')) {
+          const direction = e.code === 'ArrowRight' ? 1 : -1;
+          const next = (target.selectedIndex + direction + target.options.length) % target.options.length;
+          e.preventDefault();
+          if (next !== target.selectedIndex) {
+            target.selectedIndex = next;
+            target.dispatchEvent(new Event('change', { bubbles: true }));
           }
           return;
         }
-        if (target instanceof HTMLInputElement && target.type === 'range') return;
+        // Let native range inputs adjust on horizontal arrows. Vertical arrows
+        // always leave the slider and move to another menu control.
+        if (target instanceof HTMLInputElement && target.type === 'range'
+          && (e.code === 'ArrowLeft' || e.code === 'ArrowRight')) return;
+        if (e.repeat) { e.preventDefault(); return; }
+
+        const surface = document.querySelector<HTMLElement>(help ? '[data-menu-surface="help"]' : '[data-menu-surface]');
+        const candidates = menuFocusableItems(surface);
         const characterButton = target?.closest<HTMLElement>('[data-keyboard-character]');
-        if (phase === 'select' && characterButton) {
-          const buttons = Array.from(document.querySelectorAll<HTMLElement>('[data-keyboard-character]'));
-          const index = buttons.indexOf(characterButton);
+        const onSelectChoice = phase === 'select' && !help && (
+          !!characterButton
+          || !!target?.matches('[data-testid="button-race"], [data-testid="button-back"]')
+        );
+        e.preventDefault();
+        if (onSelectChoice) {
+          const buttons = Array.from(surface?.querySelectorAll<HTMLElement>('[data-keyboard-character]') ?? []);
+          const index = buttons.findIndex(button => Number(button.dataset.keyboardCharacter) === selectedId);
           const direction = e.code === 'ArrowLeft' || e.code === 'ArrowUp' ? -1 : 1;
           const next = buttons[(index + direction + buttons.length) % buttons.length];
-          e.preventDefault();
-          next?.focus({ preventScroll: true });
           next?.click();
+          if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
+            const current = candidates.indexOf(target as HTMLElement);
+            const nextIndex = Math.max(0, Math.min(candidates.length - 1, current + direction));
+            candidates[nextIndex]?.focus({ preventScroll: true });
+          } else if (characterButton) {
+            next?.focus({ preventScroll: true });
+          }
           return;
-        }
-        e.preventDefault();
-        const surface = document.querySelector<HTMLElement>(help ? '[data-menu-surface="help"]' : '[data-menu-surface]');
-        const candidates = surface
-          ? Array.from(surface.querySelectorAll<HTMLElement>('button:not([disabled]), select:not([disabled]), input:not([disabled])'))
-            .filter(el => el.getClientRects().length > 0)
-          : [];
-        if (phase !== 'race' && !help) {
-          const topbar = document.querySelector<HTMLElement>('[data-menu-topbar]');
-          if (topbar) candidates.push(...Array.from(topbar.querySelectorAll<HTMLElement>('button:not([disabled])')).filter(el => el.getClientRects().length > 0));
         }
         if (!candidates.length) return;
         const index = candidates.indexOf(target as HTMLElement);
         const direction = e.code === 'ArrowLeft' || e.code === 'ArrowUp' ? -1 : 1;
-        const nextIndex = index < 0 ? 0 : (index + direction + candidates.length) % candidates.length;
+        const nextIndex = phase === 'select'
+          ? Math.max(0, Math.min(candidates.length - 1, (index < 0 ? 0 : index) + direction))
+          : index < 0 ? 0 : (index + direction + candidates.length) % candidates.length;
         candidates[nextIndex]?.focus({ preventScroll: true });
-      } else if (e.code === 'Space' && !(target instanceof HTMLButtonElement) && !(target instanceof HTMLSelectElement)) {
+        return;
+      }
+
+      if ((e.code === 'Enter' || e.code === 'Space') && phase === 'select' && !help) {
+        const confirmsRace = !!target?.closest('[data-keyboard-character]')
+          || !!target?.matches('[data-testid="button-race"]');
+        if (confirmsRace) {
+          e.preventDefault();
+          startRace(selectedId);
+          return;
+        }
+      }
+      if (e.code === 'Space' && !(target instanceof HTMLButtonElement) && !(target instanceof HTMLSelectElement)) {
         e.preventDefault();
       }
     };
@@ -191,7 +218,7 @@ export default function HauntedKart() {
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [phase, help, setPause, clearInputs, closeHelp, toMenu]);
+  }, [phase, help, setPause, clearInputs, closeHelp, toMenu, startRace, selectedId]);
 
   const toggleMute = () => { audio.start(); audio.setMuted(!muted); };
 

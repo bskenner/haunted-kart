@@ -42,7 +42,7 @@ export function TitleScreen({ onPlay, onHelp, ...difficulty }: { onPlay: () => v
         <h1 className="logo-text text-[19vw] sm:text-[9rem] leading-[0.85] flicker" data-testid="text-title">Haunted<br />Kart</h1>
       </div>
       <div className="title-menu flex flex-col items-center gap-2.5 pointer-events-auto rise" style={{ animationDelay: '.3s' }}>
-        <button data-testid="button-play" onClick={onPlay} className="btn-pumpkin pulse-ring rounded-2xl px-14 py-4 text-2xl font-extrabold uppercase tracking-wider">Jogar</button>
+        <button data-testid="button-play" data-menu-primary onClick={onPlay} className="btn-pumpkin pulse-ring rounded-2xl px-14 py-4 text-2xl font-extrabold uppercase tracking-wider">Jogar</button>
         <button data-testid="button-instructions" onClick={onHelp} className="text-purple-200 underline underline-offset-4 decoration-orange-400/60 hover:text-orange-300">Como jogar</button>
         <DifficultySelect {...difficulty} />
         <SoundControls />
@@ -100,7 +100,7 @@ export function SelectScreen({ selectedId, onSelect, onRace, onBack, ...difficul
         </div>
         <DifficultySelect {...difficulty} />
         <p className="select-key-hint text-[10px] text-purple-300/70 text-center">←/→ escolhem personagem · Enter/Espaço confirma · Esc volta</p>
-        <button data-testid="button-race" onClick={onRace} className="btn-pumpkin rounded-2xl py-3.5 text-xl font-extrabold uppercase tracking-wider flex items-center justify-center gap-2 md:mt-auto">
+        <button data-testid="button-race" data-menu-primary onClick={onRace} className="btn-pumpkin rounded-2xl py-3.5 text-xl font-extrabold uppercase tracking-wider flex items-center justify-center gap-2 md:mt-auto">
           <Flag className="w-5 h-5" /> Correr
         </button>
       </div>
@@ -271,7 +271,7 @@ export function ResultsScreen({ results, motorClass, playerId, onAgain, onChange
           })}
         </ol>
         <div className="results-actions grid grid-cols-1 sm:grid-cols-2 gap-2 mt-6">
-          <button data-testid="button-race-again" onClick={onAgain} className="btn-pumpkin rounded-2xl py-3 font-extrabold uppercase flex items-center justify-center gap-2"><RotateCcw className="w-4 h-4" /> Correr de novo</button>
+          <button data-testid="button-race-again" data-menu-primary onClick={onAgain} className="btn-pumpkin rounded-2xl py-3 font-extrabold uppercase flex items-center justify-center gap-2"><RotateCcw className="w-4 h-4" /> Correr de novo</button>
           <button data-testid="button-change-character" onClick={onChange} className="btn-ghost rounded-2xl py-3 font-semibold flex items-center justify-center gap-2"><Users className="w-4 h-4" /> Trocar personagem</button>
         </div>
         <button data-testid="button-menu" onClick={onMenu} className="w-full mt-2 text-sm text-purple-300 hover:text-orange-300 py-2 flex items-center justify-center gap-1"><Home className="w-4 h-4" /> Menu principal</button>
@@ -292,7 +292,7 @@ export function PauseOverlay({ onResume, onRestart, onMenu }: { onResume: () => 
         <h2 className="logo-text text-5xl mb-4">Pausa</h2>
         <div className="flex flex-col gap-2">
           <SoundControls />
-          <button data-testid="button-resume" onClick={onResume} className="btn-pumpkin rounded-2xl py-3 font-extrabold uppercase flex items-center justify-center gap-2"><Play className="w-4 h-4" /> Continuar</button>
+          <button data-testid="button-resume" data-menu-primary onClick={onResume} className="btn-pumpkin rounded-2xl py-3 font-extrabold uppercase flex items-center justify-center gap-2"><Play className="w-4 h-4" /> Continuar</button>
           <button data-testid="button-restart" onClick={onRestart} className="btn-ghost rounded-2xl py-3 font-semibold">Reiniciar corrida</button>
           <button data-testid="button-quit" onClick={onMenu} className="btn-ghost rounded-2xl py-3 font-semibold">Sair para o menu</button>
         </div>

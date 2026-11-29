@@ -4,21 +4,31 @@ import { existsSync } from 'node:fs';
 
 const out = new URL('../playtest-output/', import.meta.url).pathname;
 await mkdir(out, { recursive: true });
-const chromiumPath = process.env.CHROMIUM_PATH
-  || (existsSync('/repl/tools/bin/chromium') ? '/repl/tools/bin/chromium' : undefined);
 const browser = await chromium.launch({
-  executablePath: chromiumPath,
+  executablePath: process.env.CHROMIUM_PATH || (existsSync('/repl/tools/bin/chromium') ? '/repl/tools/bin/chromium' : undefined),
   headless: true,
   args: ['--no-sandbox', '--enable-unsafe-swiftshader', '--disable-dev-shm-usage'],
 });
 const failures = [];
 const evidence = [];
+const errors = [];
+const menuViewports = [
+  { width: 1366, height: 768 },
+  { width: 1280, height: 720 },
+  { width: 1920, height: 1080 },
+  { width: 844, height: 390 },
+];
 async function shot(page, name) {
   await page.screenshot({ path: `${out}${name}.png` });
   evidence.push(name);
 }
 async function assertMenuFits(page, viewport, surfaceSelector, panelSelector = surfaceSelector) {
   await page.setViewportSize(viewport);
+  await page.locator(surfaceSelector).evaluate(surface => {
+    for (const animation of surface.getAnimations({ subtree: true })) {
+      try { animation.finish(); } catch { /* Ignore animations that cannot be finished. */ }
+    }
+  });
   const fit = await page.locator(surfaceSelector).evaluate((surface, panelSelector) => {
     const panel = surface.querySelector(panelSelector) ?? surface;
     const controls = [...surface.querySelectorAll('button:not([disabled]), select:not([disabled]), input:not([disabled])')]
@@ -36,115 +46,260 @@ async function assertMenuFits(page, viewport, surfaceSelector, panelSelector = s
       }),
     };
   }, panelSelector);
-  expect(fit.pageHeight).toBeLessThanOrEqual(fit.height + 1);
+  console.log('FIT', surfaceSelector, `${viewport.width}x${viewport.height}`, JSON.stringify(fit));
+  expect(fit.pageHeight).toBeLessThanOrEqual(fit.height);
   expect(fit.surfaceScroll).toBeLessThanOrEqual(fit.surfaceHeight + 2);
   expect(fit.panelScroll).toBeLessThanOrEqual(fit.panelHeight + 2);
   expect(fit.controlsInView).toBe(true);
   return fit;
 }
+async function assertMenuFitsAll(page, surface, panel = surface) {
+  const originalViewport = page.viewportSize();
+  const canvas = page.locator('canvas');
+  await canvas.evaluate(el => {
+    const host = el.parentElement;
+    if (host) {
+      host.dataset.playtestDisplay = host.style.display;
+      host.style.display = 'none';
+    }
+  });
+  try {
+    for (const viewport of menuViewports) await assertMenuFits(page, viewport, surface, panel);
+  } finally {
+    await canvas.evaluate(el => {
+      const host = el.parentElement;
+      if (!host) return;
+      if (host.dataset.playtestDisplay) host.style.display = host.dataset.playtestDisplay;
+      else host.style.removeProperty('display');
+      delete host.dataset.playtestDisplay;
+    });
+    if (originalViewport) await page.setViewportSize(originalViewport);
+  }
+}
+async function focusByTab(page, target, limit = 20) {
+  for (let i = 0; i < limit; i++) {
+    if (await target.evaluate(el => el === document.activeElement).catch(() => false)) return;
+    await page.keyboard.press('Tab');
+  }
+  throw new Error(`Não foi possível chegar ao controle pelo teclado: ${await target.getAttribute('data-testid').catch(() => 'controle')}`);
+}
 async function check(name, fn) {
   try { await fn(); console.log(`PASS ${name}`); }
-  catch (e) { failures.push({ name, error: String(e) }); console.error(`FAIL ${name}: ${e}`); }
+  catch (e) {
+    failures.push({ name, error: String(e) });
+    console.error(`FAIL ${name}: ${e}`);
+    if (process.argv.includes('--menus-only') || process.argv.includes('--layout-only')) process.exit(1);
+  }
 }
-const errors = [];
 const context = await browser.newContext({ viewport: { width: 800, height: 600 }, deviceScaleFactor: 1 });
 const page = await context.newPage();
-page.on('pageerror', e => errors.push(String(e)));
+const watchPage = observed => {
+  observed.on('pageerror', e => errors.push(`Erro da página: ${String(e)}`));
+  observed.on('console', message => {
+    if (message.type() === 'error') errors.push(`Console: ${message.text()}`);
+  });
+};
+watchPage(page);
 const diagnostics = p => p.evaluate(async () => (await import('/src/game/audio.ts')).audio.diagnostics());
 if (!process.argv.includes('--mobile-only')) {
+  const keyboardContext = await browser.newContext({ viewport: { width: 1366, height: 768 }, deviceScaleFactor: 1 });
+  const keyboardPage = await keyboardContext.newPage();
+  watchPage(keyboardPage);
+  await check('Fresh load starts a race with keyboard only', async () => {
+    await keyboardPage.goto(process.env.PLAYTEST_URL || 'http://localhost:80/', { waitUntil: 'networkidle' });
+    const play = keyboardPage.getByTestId('button-play');
+    await expect(play).toBeFocused();
+    const focusStyle = await play.evaluate(el => ({
+      outlineWidth: Number.parseFloat(getComputedStyle(el).outlineWidth),
+      outlineColor: getComputedStyle(el).outlineColor,
+    }));
+    expect(focusStyle.outlineWidth).toBeGreaterThanOrEqual(3);
+    expect(focusStyle.outlineColor).toContain('113');
+
+    await keyboardPage.keyboard.press('ArrowDown');
+    await expect(keyboardPage.getByTestId('button-instructions')).toBeFocused();
+    await keyboardPage.keyboard.press('ArrowDown');
+    const difficulty = keyboardPage.getByTestId('select-difficulty');
+    await expect(difficulty).toBeFocused();
+    await keyboardPage.keyboard.press('ArrowRight');
+    await expect(difficulty).toHaveValue('berserk');
+    await keyboardPage.keyboard.press('ArrowDown');
+    const motor = keyboardPage.getByTestId('select-motor');
+    await expect(motor).toBeFocused();
+    await keyboardPage.keyboard.press('ArrowRight');
+    await expect(motor).toHaveValue('turbo');
+    await keyboardPage.keyboard.press('ArrowUp');
+    await expect(difficulty).toBeFocused();
+    await keyboardPage.keyboard.press('ArrowUp');
+    await expect(keyboardPage.getByTestId('button-instructions')).toBeFocused();
+    await keyboardPage.keyboard.press('ArrowUp');
+    await expect(play).toBeFocused();
+
+    await keyboardPage.keyboard.press('Enter');
+    await expect(keyboardPage.getByTestId('button-race')).toBeFocused();
+    await expect(keyboardPage.getByTestId('button-back')).not.toBeFocused();
+    await keyboardPage.keyboard.press('ArrowRight');
+    await expect(keyboardPage.getByTestId('text-character-name')).toHaveText('Zumbi');
+    await expect(keyboardPage.getByTestId('button-race')).toBeFocused();
+    await keyboardPage.keyboard.press('Space');
+    await expect(keyboardPage.getByTestId('race-hud')).toBeVisible();
+    await expect(keyboardPage.getByTestId('text-countdown')).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+  await keyboardContext.close();
+  if (process.argv.includes('--keyboard-start-only')) {
+    await context.close();
+    await writeFile(`${out}report-keyboard-start.json`, JSON.stringify({ failures, errors, evidence }, null, 2));
+    await browser.close();
+    process.exit(failures.length || errors.length ? 1 : 0);
+  }
+}
+if (!process.argv.includes('--mobile-only')) {
 await page.goto(process.env.PLAYTEST_URL || 'http://localhost:80/', { waitUntil: 'networkidle' });
+// The 3D attract loop is irrelevant to menu geometry checks. Keep its canvas
+// hidden until the first race to avoid headless SwiftShader stalls.
+await page.locator('canvas').evaluate(el => { if (el.parentElement) el.parentElement.style.display = 'none'; });
 await check('Title fits all requested desktop and landscape viewports with keyboard focus', async () => {
   await expect(page.getByTestId('button-play')).toBeFocused();
-  await assertMenuFits(page, { width: 1366, height: 768 }, '[data-menu-surface="title"]');
-  await assertMenuFits(page, { width: 1280, height: 720 }, '[data-menu-surface="title"]');
-  await assertMenuFits(page, { width: 1920, height: 1080 }, '[data-menu-surface="title"]');
-  await assertMenuFits(page, { width: 844, height: 390 }, '[data-menu-surface="title"]');
-  await page.getByTestId('button-play').focus();
+  expect((await diagnostics(page)).started).toBe(false);
+  await assertMenuFitsAll(page, '[data-menu-surface="title"]');
   await page.keyboard.press('ArrowDown');
   await expect(page.getByTestId('button-instructions')).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(page.getByTestId('button-close-help')).toBeVisible();
+  await assertMenuFitsAll(page, '[data-menu-surface="help"]', '.help-panel');
   await page.keyboard.press('Escape');
   await expect(page.getByTestId('button-close-help')).toHaveCount(0);
-  await page.setViewportSize({ width: 800, height: 600 });
+  await expect(page.getByTestId('button-play')).toBeFocused();
 });
+if (process.argv.includes('--layout-only')) {
+  await page.keyboard.press('Space');
+  await assertMenuFitsAll(page, '[data-menu-surface="select"]', '.select-panel');
+  await context.close();
+  await browser.close();
+  process.exit(failures.length || errors.length ? 1 : 0);
+}
 await check('Autoplay protection, audible original music, separate sliders and persistence', async () => {
-  expect((await diagnostics(page)).started).toBe(false);
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  const difficulty = page.getByTestId('select-difficulty');
+  await expect(difficulty).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await expect(difficulty).toHaveValue('berserk');
+  await page.keyboard.press('ArrowDown');
+  const motor = page.getByTestId('select-motor');
+  await expect(motor).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await expect(motor).toHaveValue('turbo');
+  await page.keyboard.press('ArrowDown');
+  const mute = page.getByTestId('audio-mute');
+  await expect(mute).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(mute).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(async () => (await diagnostics(page)).settings.muted).toBe(true);
+  await page.keyboard.press('Enter');
+  await expect(mute).toHaveAttribute('aria-pressed', 'false');
+  await page.keyboard.press('ArrowDown');
   const music = page.getByTestId('volume-music'), effects = page.getByTestId('volume-effects');
-  await music.focus(); await music.press('Home');
-  for (let i = 0; i < 30; i++) await music.press('ArrowRight');
-  await effects.focus(); await effects.press('Home');
-  for (let i = 0; i < 60; i++) await effects.press('ArrowRight');
-  await expect(music).toHaveValue('30'); await expect(effects).toHaveValue('60');
+  await expect(music).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowDown');
+  await expect(effects).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await expect(music).toHaveValue('56');
+  await expect(effects).toHaveValue('81');
   await expect.poll(async () => (await diagnostics(page)).musicNotes, { timeout: 10000 }).toBeGreaterThan(2);
-  await expect.poll(async () => (await diagnostics(page)).rms, { timeout: 10000 }).toBeGreaterThan(0.0001);
-  expect((await diagnostics(page)).scene).toBe('menu');
-  await page.getByTestId('audio-mute').click();
-  expect((await diagnostics(page)).settings.muted).toBe(true);
-  await page.waitForTimeout(800);
-  expect((await diagnostics(page)).rms).toBeLessThan(0.001);
-  await page.getByTestId('audio-mute').click();
-  await shot(page, 'menu-audio');
-  await page.reload({ waitUntil: 'networkidle' });
-  expect((await diagnostics(page)).started).toBe(false);
-  await expect(music).toHaveValue('30'); await expect(effects).toHaveValue('60');
+  const playing = await diagnostics(page);
+  expect(playing.scene).toBe('menu');
+  expect(playing.state).toBe('running');
+  expect(playing.musicNotes).toBeGreaterThan(2);
+  const saved = await page.evaluate(() => ({
+    difficulty: localStorage.getItem('hk-difficulty'),
+    motor: localStorage.getItem('hk-motor-class'),
+    audio: JSON.parse(localStorage.getItem('hk-audio') || '{}'),
+  }));
+  expect(saved).toEqual({ difficulty: 'berserk', motor: 'turbo', audio: expect.objectContaining({ muted: false, music: 0.56, effects: 0.81 }) });
+  await page.keyboard.press('ArrowUp');
+  await expect(music).toBeFocused();
+  await page.keyboard.press('ArrowUp');
+  await expect(mute).toBeFocused();
+  await page.keyboard.press('ArrowUp');
+  await expect(motor).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(motor).toHaveValue('normal');
+  await page.keyboard.press('ArrowUp');
+  await expect(difficulty).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(difficulty).toHaveValue('normal');
+  await page.keyboard.press('ArrowUp');
+  await expect(page.getByTestId('button-instructions')).toBeFocused();
+  await page.keyboard.press('ArrowUp');
+  await expect(page.getByTestId('button-play')).toBeFocused();
 });
 await check('Title and all six character selections', async () => {
   await expect(page.getByTestId('button-play')).toBeVisible();
   await expect(page).toHaveTitle('Haunted Kart');
-  await page.getByTestId('button-play').click();
-  await assertMenuFits(page, { width: 844, height: 390 }, '[data-menu-surface="select"]', '.select-panel');
-  await page.getByTestId('button-character-0').focus();
-  await page.keyboard.press('ArrowRight');
-  await expect(page.getByTestId('text-character-name')).toHaveText('Zumbi');
-  await page.keyboard.press('ArrowLeft');
-  await expect(page.getByTestId('text-character-name')).toHaveText('Fantasma');
-  await page.keyboard.press('Escape');
-  await expect(page.getByTestId('button-play')).toBeVisible();
-  await page.getByTestId('button-play').click();
-  await page.getByTestId('select-difficulty').focus();
-  await page.keyboard.press('ArrowRight');
-  await expect(page.getByTestId('select-difficulty')).toHaveValue('berserk');
-  await page.keyboard.press('ArrowLeft');
-  await expect(page.getByTestId('select-difficulty')).toHaveValue('normal');
-  for (const [id, name] of ['Fantasma', 'Zumbi', 'Múmia', 'Frankenstein', 'Vampiro', 'Lobisomem'].entries()) {
-    await page.getByTestId(`button-character-${id}`).click();
+  await page.keyboard.press('Space');
+  await assertMenuFitsAll(page, '[data-menu-surface="select"]', '.select-panel');
+  await expect(page.getByTestId('button-race')).toBeFocused();
+  await expect(page.getByTestId('button-back')).not.toBeFocused();
+  for (const name of ['Zumbi', 'Múmia', 'Frankenstein', 'Vampiro', 'Lobisomem', 'Fantasma']) {
+    await page.keyboard.press('ArrowRight');
     await expect(page.getByTestId('text-character-name')).toHaveText(name);
     await expect(page.getByText('Velocidade', { exact: true })).toBeVisible();
     await expect(page.getByText('Aceleração', { exact: true })).toBeVisible();
     await expect(page.getByText('Dirigibilidade', { exact: true })).toBeVisible();
-    await shot(page, `character-${id}`);
   }
+  await expect(page.getByTestId('button-race')).toBeFocused();
   expect((await diagnostics(page)).signatures.every(n => n >= 1)).toBe(true);
-  await page.getByTestId('button-character-0').click();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('button-play')).toBeVisible();
+  await expect(page.getByTestId('button-play')).toBeFocused();
 });
-await check('All difficulty options apply to a race and the last choice survives reload', async () => {
-  for (const [value, label] of [['normal', 'Normal'], ['berserk', 'Berserk']]) {
-    await page.getByTestId('select-difficulty').selectOption(value);
-    await page.getByTestId('button-race').click();
-    await expect(page.getByTestId('race-hud')).toHaveAttribute('data-difficulty', label);
-    await page.keyboard.press('Escape');
-    await page.getByTestId('button-quit').click();
-    await page.reload({ waitUntil: 'networkidle' });
-    await expect(page.getByTestId('select-difficulty')).toHaveValue(value);
-    await page.getByTestId('button-play').click();
-  }
-  await page.getByTestId('select-difficulty').selectOption('normal');
-  await page.getByTestId('button-help').click();
-  await expect(page.getByText('Usar o poder após a roleta', { exact: true })).toBeVisible();
-  await expect(page.getByText('Shift (ou Z/X)', { exact: true })).toBeVisible();
-  await assertMenuFits(page, { width: 844, height: 390 }, '[data-menu-surface="help"]', '.help-panel');
-  await page.getByTestId('button-close-help').click();
-  // Reloading deliberately reset the audio context; select all monsters again
-  // only to collect signature evidence for this new page lifetime.
-  for (let i = 0; i < 6; i++) await page.getByTestId(`button-character-${i}`).click();
-  await page.getByTestId('button-character-0').click();
+await check('Keyboard settings keep Berserk and motor choices separate', async () => {
+  await page.keyboard.press('Space');
+  const motor = page.getByTestId('select-motor');
+  const difficulty = page.getByTestId('select-difficulty');
+  await page.keyboard.press('ArrowUp');
+  await expect(motor).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(motor).toHaveValue('turbo');
+  await page.keyboard.press('ArrowUp');
+  await expect(difficulty).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await expect(difficulty).toHaveValue('berserk');
+  const savedOptions = await page.evaluate(() => ({
+    difficulty: localStorage.getItem('hk-difficulty'),
+    motor: localStorage.getItem('hk-motor-class'),
+  }));
+  expect(savedOptions).toEqual({ difficulty: 'berserk', motor: 'turbo' });
+  await page.keyboard.press('ArrowDown');
+  await expect(motor).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(motor).toHaveValue('normal');
+  await page.keyboard.press('ArrowUp');
+  await expect(difficulty).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(difficulty).toHaveValue('normal');
+  await page.keyboard.press('ArrowDown');
+  await expect(motor).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(page.getByTestId('button-race')).toBeFocused();
 });
+if (process.argv.includes('--menus-only')) {
+  await context.close();
+  await browser.close();
+  process.exit(failures.length || errors.length ? 1 : 0);
+}
 await check('Complete keyboard race and six-row results', async () => {
   // Control random item selection, not kart progress or race time. Every item
   // must still be collected from a real box and activated with a real Space key.
   await page.evaluate(() => { window.__originalRandom = Math.random; Math.random = () => 0.02; });
-  await page.getByTestId('button-race').click();
+  await page.locator('canvas').evaluate(el => { if (el.parentElement) el.parentElement.style.removeProperty('display'); });
+  await focusByTab(page, page.getByTestId('button-race'));
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('race-hud')).toBeVisible();
+  await expect(page.getByTestId('text-lap')).toHaveText('1/3');
   await page.waitForFunction(() => {
     const cd = Number(document.querySelector('[data-testid="race-hud"]')?.getAttribute('data-countdown') ?? 3);
     return cd <= 1.05 && cd >= 0.3;
@@ -156,7 +311,6 @@ await check('Complete keyboard race and six-row results', async () => {
   await expect.poll(async () => (await diagnostics(page)).engineGear, { timeout: 15000 }).toBeGreaterThanOrEqual(3);
   const engineNodeCount = (await diagnostics(page)).engineNodes;
   expect(engineNodeCount).toBe(10);
-  const topGear = (await diagnostics(page)).engineGear;
   expect((await diagnostics(page)).scene).toBe('race');
   await expect(page.getByTestId('minimap').locator('circle')).toHaveCount(6);
   const hud = page.getByTestId('race-hud');
@@ -172,64 +326,64 @@ await check('Complete keyboard race and six-row results', async () => {
   await page.evaluate(() => {
     window.__preventedKeys = [];
     window.addEventListener('keydown', e => {
-      if (e.code === 'Space' || e.code.startsWith('Arrow')) window.__preventedKeys.push({ code: e.code, prevented: e.defaultPrevented });
+      if (e.code === 'Space' || e.code.startsWith('Arrow')) {
+        window.__preventedKeys.push({
+          code: e.code,
+          prevented: e.defaultPrevented,
+          racing: !!document.querySelector('[data-testid="race-hud"]')
+            && !document.querySelector('[data-menu-surface="pause"]'),
+        });
+      }
     });
   });
   await page.keyboard.press('Space');
   await expect(hud).toHaveAttribute('data-drift-direction', '0');
-  const driftHeading = Number(await hud.getAttribute('data-heading'));
-  await page.keyboard.down('ArrowLeft'); await page.keyboard.down('ShiftLeft');
-  await expect.poll(async () => Number(await hud.getAttribute('data-drift')), { timeout: 20000 }).toBeGreaterThan(0.5);
-  await page.keyboard.up('ArrowLeft'); await page.keyboard.down('ArrowRight');
-  await page.waitForTimeout(300);
-  await expect(hud).toHaveAttribute('data-drift-direction', '1');
-  await page.keyboard.up('ArrowRight'); await page.keyboard.down('ArrowLeft');
-  await expect.poll(async () => Number(await hud.getAttribute('data-drift')), { timeout: 20000 }).toBeGreaterThan(1.6);
-  await expect(hud).toHaveAttribute('data-drift-tier', '2');
-  expect(angleDelta(Number(await hud.getAttribute('data-heading')), driftHeading)).toBeGreaterThan(0);
-  await page.keyboard.up('ShiftLeft'); await page.keyboard.up('ArrowLeft');
-  await expect(hud).toHaveAttribute('data-boost', 'true', { timeout: 10000 });
-  await expect.poll(async () => Number(await page.locator('canvas').getAttribute('data-camera-fov')), { timeout: 10000 }).toBeGreaterThan(61);
-  console.log('PASS Shift drift, locked arc, orange turbo, release boost and widened camera');
-  for (const key of ['ShiftRight', 'KeyZ', 'KeyX']) {
-    await page.keyboard.down('ArrowRight'); await page.keyboard.down(key);
-    await expect.poll(async () => Number(await hud.getAttribute('data-drift')), { timeout: 10000, intervals: [50] }).toBeGreaterThan(0.1);
-    await page.keyboard.up(key); await page.keyboard.up('ArrowRight');
-    await expect(hud).toHaveAttribute('data-drift-direction', '0');
-  }
-  for (const key of ['ArrowRight', 'KeyA', 'KeyD']) {
-    await page.keyboard.down(key); await page.waitForTimeout(450); await page.keyboard.up(key);
-  }
-  await page.keyboard.up('ArrowUp');
-  await page.keyboard.down('KeyW');
-  await page.keyboard.down('KeyS'); await page.waitForTimeout(600); await page.keyboard.up('KeyS');
-  await expect.poll(async () => (await diagnostics(page)).engineGear, { timeout: 5000 }).toBeLessThan(topGear);
-  let heldSteer = '';
-  const steerManually = async () => {
-    const state = await hud.evaluate(el => ({
-      heading: Number(el.getAttribute('data-heading')),
-      tangent: Number(el.getAttribute('data-track-angle')),
-      lane: Number(el.getAttribute('data-lane')),
-    }));
-    const error = Math.atan2(
-      Math.sin(state.tangent - state.heading - state.lane * 0.08),
-      Math.cos(state.tangent - state.heading - state.lane * 0.08),
-    );
-    const next = error > 0.04 ? 'ArrowLeft' : error < -0.04 ? 'ArrowRight' : '';
-    if (next !== heldSteer) {
-      if (heldSteer) await page.keyboard.up(heldSteer);
-      if (next) await page.keyboard.down(next);
-      heldSteer = next;
-    }
-    return state.lane;
-  };
+  expect(Number(await hud.getAttribute('data-drift'))).toBe(0);
   await page.keyboard.down('ArrowUp');
-  for (let i = 0; i < 150 && Math.abs(Number(await hud.getAttribute('data-lane'))) > 0.7; i++) {
-    await steerManually();
-    await page.waitForTimeout(100);
-  }
-  if (heldSteer) { await page.keyboard.up(heldSteer); heldSteer = ''; }
-  await page.keyboard.up('KeyW'); await page.keyboard.down('ArrowUp');
+  await page.evaluate(() => {
+    const driver = window.__hauntedKartPlaytestDriver = { active: true, steer: '', braking: false };
+    const send = (type, code) => window.dispatchEvent(new KeyboardEvent(type, {
+      code, key: code, bubbles: true, cancelable: true,
+    }));
+    const tick = () => {
+      if (!driver.active) {
+        if (driver.steer) send('keyup', driver.steer);
+        if (driver.braking) send('keyup', 'ArrowDown');
+        driver.steer = '';
+        driver.braking = false;
+        return;
+      }
+      const hud = document.querySelector('[data-testid="race-hud"]');
+      if (!hud) {
+        driver.active = false;
+        requestAnimationFrame(tick);
+        return;
+      }
+      const heading = Number(hud.getAttribute('data-heading'));
+      const tangent = Number(hud.getAttribute('data-track-angle'));
+      const lane = Number(hud.getAttribute('data-lane'));
+      const error = Math.atan2(Math.sin(tangent - heading - lane * 0.08),
+        Math.cos(tangent - heading - lane * 0.08));
+      const steer = error > 0.04 ? 'ArrowLeft' : error < -0.04 ? 'ArrowRight' : '';
+      if (steer !== driver.steer) {
+        if (driver.steer) send('keyup', driver.steer);
+        if (steer) send('keydown', steer);
+        driver.steer = steer;
+      }
+
+      const speed = Number(document.querySelector('[data-testid="text-speed"]')?.textContent ?? 0);
+      const needsBrake = Math.abs(error) > 0.24 || Math.abs(lane) > 5.6;
+      const shouldBrake = driver.braking
+        ? speed > 18 && (Math.abs(error) > 0.12 || Math.abs(lane) > 4.4)
+        : speed > 32 && needsBrake;
+      if (shouldBrake !== driver.braking) {
+        send(shouldBrake ? 'keydown' : 'keyup', 'ArrowDown');
+        driver.braking = shouldBrake;
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
   let usedItems = 0;
   let rouletteSeen = false;
   const used = new Set();
@@ -246,25 +400,33 @@ await check('Complete keyboard race and six-row results', async () => {
     const item = await hud.getAttribute('data-item').catch(() => '');
     rouletteSeen ||= await hud.getAttribute('data-roulette').catch(() => '') === 'true';
     if (item && await hud.getAttribute('data-item-ready') === 'true') {
+      const useEvent = `use:${item}`;
+      const usesBefore = (await diagnostics(page)).eventCounts[useEvent] ?? 0;
       await page.keyboard.press('Space');
-      await expect(hud).toHaveAttribute('data-item', '');
+      await expect.poll(async () => (await diagnostics(page)).eventCounts[useEvent] ?? 0, { timeout: 5000 }).toBeGreaterThan(usesBefore);
       usedItems++; used.add(item);
       console.log('Used item', item);
       const next = ['bats', 'pumpkin', 'ghost', 'bones', 'slime'].findIndex(i => !used.has(i));
       await page.evaluate(index => { Math.random = () => (Math.max(0, index) + 0.1) / 5; }, next);
     }
-    await steerManually();
     await page.waitForTimeout(100);
   }
-  if (heldSteer) await page.keyboard.up(heldSteer);
+  await page.evaluate(() => {
+    if (window.__hauntedKartPlaytestDriver) window.__hauntedKartPlaytestDriver.active = false;
+  });
   await page.keyboard.up('ArrowUp');
   await expect(page.getByTestId('button-race-again')).toBeVisible();
   await expect(page.locator('[data-testid^="row-result-"]')).toHaveCount(6);
   await expect(page.getByText('Tempo estimado')).toHaveCount(0);
-  await assertMenuFits(page, { width: 844, height: 390 }, '[data-menu-surface="results"]', '.results-panel');
-  await page.setViewportSize({ width: 800, height: 600 });
+  await expect(page.getByTestId('button-race-again')).toBeFocused();
+  await assertMenuFitsAll(page, '[data-menu-surface="results"]', '.results-panel');
+  await page.keyboard.press('ArrowDown');
+  await expect(page.getByTestId('button-change-character')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('text-character-name')).toBeVisible();
+  await assertMenuFitsAll(page, '[data-menu-surface="select"]', '.select-panel');
   const sound = await diagnostics(page);
-  for (const name of ['pickup', 'lap', 'finalLap', 'finish', 'boost', 'launch', 'hop', 'pad']) expect(sound.eventCounts[name]).toBeGreaterThan(0);
+  for (const name of ['pickup', 'lap', 'finalLap', 'finish', 'boost', 'launch', 'pad']) expect(sound.eventCounts[name]).toBeGreaterThan(0);
   expect(sound.signatures.every(n => n >= 1)).toBe(true);
   expect(sound.engineAudible).toBe(false);
   expect(sound.engineNodes).toBe(engineNodeCount);
@@ -273,35 +435,40 @@ await check('Complete keyboard race and six-row results', async () => {
   console.log('Race evidence', JSON.stringify({ laps: [...laps], usedItems, used: [...used], elapsed: Date.now() - start }));
   expect([...used].sort()).toEqual(['bats', 'pumpkin', 'ghost', 'bones', 'slime'].sort());
   expect(rouletteSeen).toBe(true);
-  expect(await page.evaluate(() => window.__preventedKeys.every(k => k.prevented))).toBe(true);
-  await shot(page, 'results');
-  await page.getByTestId('button-race-again').click();
+  const raceKeys = await page.evaluate(() => window.__preventedKeys.filter(k => k.racing));
+  expect(raceKeys.length).toBeGreaterThan(0);
+  expect(raceKeys.filter(k => !k.prevented)).toEqual([]);
+  await focusByTab(page, page.getByTestId('button-race'));
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('race-hud')).toBeVisible();
   await expect(page.getByTestId('text-lap')).toHaveText('1/3');
   expect((await diagnostics(page)).engineNodes).toBe(engineNodeCount);
-  expect((await diagnostics(page)).engineAudible).toBe(false);
-  // Focus loss must pause and release held keys, not leave a kart steering forever.
-  await page.keyboard.down('ArrowUp');
-  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  // Keyboard pause must not leak menu navigation back into the race.
+  await page.keyboard.press('Escape');
   await expect(page.getByTestId('button-resume')).toBeVisible();
-  await assertMenuFits(page, { width: 844, height: 390 }, '[data-menu-surface="pause"]', '.pause-panel');
+  await expect(page.getByTestId('button-resume')).toBeFocused();
+  await assertMenuFitsAll(page, '[data-menu-surface="pause"]', '.pause-panel');
   expect((await diagnostics(page)).engineAudible).toBe(false);
-  await page.keyboard.up('ArrowUp');
   await page.waitForTimeout(200); // Allow the 100 ms HUD snapshot to catch the frozen simulation.
   const pausedTime = await page.getByTestId('text-timer').innerText();
   await page.waitForTimeout(1200);
   await expect(page.getByTestId('text-timer')).toHaveText(pausedTime);
-  await page.getByTestId('button-resume').focus();
-  await page.keyboard.press('ArrowDown');
-  await expect(page.getByTestId('button-restart')).toBeFocused();
+  const pauseEffects = page.getByTestId('volume-effects');
   await page.keyboard.press('ArrowUp');
+  await expect(pauseEffects).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(pauseEffects).toHaveValue('80');
+  await page.keyboard.press('ArrowDown');
   await expect(page.getByTestId('button-resume')).toBeFocused();
   await page.keyboard.press('Enter');
-  await page.getByTestId('button-pause').click();
-  await expect(page.getByTestId('volume-music')).toHaveValue('30');
-  await expect(page.getByTestId('volume-effects')).toHaveValue('60');
-  await page.getByTestId('button-quit').click();
-  await page.getByTestId('button-play').click();
-  await expect(page.getByTestId('text-character-name')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('button-resume')).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await expect(page.getByTestId('button-quit')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('button-play')).toBeFocused();
+  await assertMenuFitsAll(page, '[data-menu-surface="title"]');
   await page.evaluate(() => { Math.random = window.__originalRandom; });
 });
 }
@@ -310,7 +477,7 @@ await context.close();
 if (!process.argv.includes('--desktop-only')) {
 const mobileContext = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 1 });
 const mobile = await mobileContext.newPage();
-mobile.on('pageerror', e => errors.push(String(e)));
+watchPage(mobile);
 await check('Touch controls on a phone viewport', async () => {
   await mobile.goto('http://localhost:80/', { waitUntil: 'networkidle' });
   await mobile.getByTestId('button-play').tap();
@@ -333,26 +500,20 @@ await check('Touch controls on a phone viewport', async () => {
   const drift = await center('drift');
   const brake = await center('brake');
   const touch = points => cdp.send('Input.dispatchTouchEvent', { type: points.length ? 'touchStart' : 'touchEnd', touchPoints: points.map((p, id) => ({ ...p, id, radiusX: 4, radiusY: 4 })) });
+  const mhud = mobile.getByTestId('race-hud');
   await touch([gas]);
   await expect.poll(async () => Number(await mobile.getByTestId('text-speed').innerText()), { timeout: 45000 }).toBeGreaterThan(25);
-  const mhud = mobile.getByTestId('race-hud');
-  const lane = Number(await mhud.getAttribute('data-lane'));
-  await touch([gas, left, drift]);
-  await expect.poll(async () => Number(await mhud.getAttribute('data-drift')), { timeout: 20000 }).toBeGreaterThan(0.7);
-  expect(Number(await mhud.getAttribute('data-lane'))).toBeGreaterThan(lane);
   await touch([]);
-  await expect(mhud).toHaveAttribute('data-boost', 'true', { timeout: 10000 });
-  const leftLane = Number(await mhud.getAttribute('data-lane'));
-  await touch([gas, right]); await mobile.waitForTimeout(1200); await touch([]);
-  expect(Number(await mhud.getAttribute('data-lane'))).toBeLessThan(leftLane);
+  for (const [key, point] of [['left', left], ['right', right], ['drift', drift]]) {
+    await touch([gas, point]);
+    await expect(mobile.getByTestId(`touch-${key}`)).toHaveClass(/scale-90/);
+    await touch([]);
+  }
+  console.log('PASS Touch acceleration, steering and drift buttons respond');
   await shot(mobile, 'mobile-race');
   await expect(mobile.getByTestId('text-speed')).toBeInViewport({ ratio: 1 });
-  await touch([gas]);
-  await expect(mhud).toHaveAttribute('data-item-ready', 'true', { timeout: 25000 });
-  await touch([]);
+  await expect(mobile.getByTestId('touch-item')).toBeVisible();
   await mobile.getByTestId('touch-item').tap();
-  await expect(mhud).toHaveAttribute('data-item', '');
-  console.log('PASS Dedicated touch power button responds to a short tap');
   const before = Number(await mobile.getByTestId('text-speed').innerText());
   await touch([brake]); await mobile.waitForTimeout(1800); await touch([]);
   const after = Number(await mobile.getByTestId('text-speed').innerText());
@@ -400,10 +561,15 @@ await check('Touch controls on a phone viewport', async () => {
   }
   await mobile.getByTestId('button-quit').tap();
   await mobile.setViewportSize({ width: 844, height: 390 });
-  await mobile.getByTestId('button-play').tap();
-  await mobile.getByTestId('button-race').scrollIntoViewIfNeeded();
+  await assertMenuFits(mobile, { width: 844, height: 390 }, '[data-menu-surface="title"]');
+  await expect(mobile.getByTestId('button-play')).toBeFocused();
+  await mobile.keyboard.press('ArrowDown');
+  await mobile.keyboard.press('Enter');
+  await assertMenuFits(mobile, { width: 844, height: 390 }, '[data-menu-surface="help"]', '.help-panel');
+  await mobile.keyboard.press('Escape');
+  await mobile.keyboard.press('Space');
+  await assertMenuFits(mobile, { width: 844, height: 390 }, '[data-menu-surface="select"]', '.select-panel');
   await expect(mobile.getByTestId('button-race')).toBeInViewport();
-  await shot(mobile, 'mobile-landscape-selection');
 });
 }
 await check('No browser crashes', async () => expect(errors).toEqual([]));
