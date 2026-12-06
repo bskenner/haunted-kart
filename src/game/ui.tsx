@@ -99,7 +99,7 @@ export function SelectScreen({ selectedId, onSelect, onRace, onBack, ...difficul
           <Stat label="Dirigibilidade" value={ch.handling} color="#9be255" />
         </div>
         <DifficultySelect {...difficulty} />
-        <p className="select-key-hint text-[10px] text-purple-300/70 text-center">←/→ escolhem personagem · Enter/Espaço confirma · Esc volta</p>
+        <p className="select-key-hint text-[10px] text-purple-300/70 text-center">Setas escolhem · Enter/Espaço corre · Tab acessa ajustes · Esc volta</p>
         <button data-testid="button-race" data-menu-primary onClick={onRace} className="btn-pumpkin rounded-2xl py-3.5 text-xl font-extrabold uppercase tracking-wider flex items-center justify-center gap-2 md:mt-auto">
           <Flag className="w-5 h-5" /> Correr
         </button>
@@ -120,11 +120,13 @@ function rankOf(race: RaceState) {
 }
 
 interface Snap {
-  lap: number; pos: number; total: number; time: number; speed: number; lane: number; heading: number; trackAngle: number; item: string | null;
+  lap: number; pos: number; total: number; time: number; raceTime: number; speed: number; lane: number; heading: number; trackAngle: number; item: string | null;
   countdown: number; message: string; boost: boolean; drift: number; offroad: boolean; wrongWay: boolean;
   pickup: boolean; used: boolean; hit: boolean; racers: { id: number; progress: number; x: number; z: number }[];
   roulette: number; recovery: number; hop: number; direction: number; draft: number; drafting: boolean; difficulty: string;
   motorClass: MotorClass;
+  lapTimes: number[]; bestLapTime: number | null; finishers: { id: number; time: number; position: number }[];
+  playerFinishPosition: number | null; remainingRacers: number;
 }
 
 export function HUD({ raceRef, pausedRef }: { raceRef: MutableRefObject<RaceState>; pausedRef: MutableRefObject<boolean> }) {
@@ -133,15 +135,21 @@ export function HUD({ raceRef, pausedRef }: { raceRef: MutableRefObject<RaceStat
     const tick = () => {
       const race = raceRef.current;
       const p = race.racers[0];
+      const finishers = race.racers.filter(r => r.finishTime !== null)
+        .sort((a, b) => a.finishTime! - b.finishTime! || a.id - b.id)
+        .map((r, index) => ({ id: r.id, time: r.finishTime!, position: index + 1 }));
       setS({
-        lap: Math.min(LAPS, Math.floor(Math.max(0, p.progress) / TRACK_LENGTH) + 1),
-        pos: rankOf(race), total: race.racers.length, time: p.finishTime ?? race.time, speed: p.finishTime === null ? p.speed : 0, lane: p.lane, heading: p.heading, trackAngle: p.trackAngle,
+        lap: Math.min(LAPS, p.completedLaps + 1),
+        pos: rankOf(race), total: race.racers.length, time: p.finishTime ?? race.time, raceTime: race.time, speed: p.speed, lane: p.lane, heading: p.heading, trackAngle: p.trackAngle,
         item: p.item, countdown: race.countdown, message: race.messageTime > 0 ? race.message : '', boost: p.boost > 0, drift: p.drifting ? p.driftCharge : 0,
         offroad: p.offroad, wrongWay: p.wrongWay > 0.35, pickup: p.pickupFlash > 0, used: p.useFlash > 0, hit: p.hitFlash > 0,
         racers: race.racers.map(r => ({ id: r.id, progress: r.progress, x: r.x, z: r.z })),
         roulette: p.roulette, recovery: p.recovery, hop: p.hop, direction: p.driftDirection,
         draft: p.draftCharge, drafting: p.draftActive, difficulty: DIFFICULTIES[race.difficulty].label,
         motorClass: race.motorClass,
+        lapTimes: p.lapTimes, bestLapTime: p.bestLapTime, finishers,
+        playerFinishPosition: finishers.find(r => r.id === p.id)?.position ?? null,
+        remainingRacers: race.racers.length - finishers.length,
       });
     };
     tick();
@@ -155,6 +163,8 @@ export function HUD({ raceRef, pausedRef }: { raceRef: MutableRefObject<RaceStat
   const showGo = s.countdown <= 0 && s.time < 0.8;
   return (
     <div className="absolute inset-0 z-20 pointer-events-none no-select" data-testid="race-hud"
+      data-race-time={s.raceTime.toFixed(3)}
+      data-player-finished={s.playerFinishPosition !== null}
       data-lane={s.lane.toFixed(3)} data-heading={s.heading.toFixed(4)} data-track-angle={s.trackAngle.toFixed(4)}
       data-drift={s.drift.toFixed(3)} data-drift-tier={driftTier(s.drift)} data-drift-direction={s.direction} data-hop={s.hop.toFixed(3)}
       data-offroad={s.offroad} data-boost={s.boost} data-item={s.item ?? ''} data-item-ready={!!s.item && s.roulette === 0}
@@ -171,9 +181,27 @@ export function HUD({ raceRef, pausedRef }: { raceRef: MutableRefObject<RaceStat
           <div className="font-mono text-2xl font-bold" data-testid="text-lap">{s.lap}/{LAPS}</div>
           <div className="font-mono text-sm text-orange-200" data-testid="text-timer">{formatTime(s.time)}</div>
           <div className="text-[9px] text-purple-300">{s.difficulty}</div>
+          {s.lap === LAPS && <div data-testid="last-lap-indicator" className="mt-1 rounded-lg bg-orange-500/25 px-2 py-0.5 text-[10px] font-extrabold tracking-wider text-orange-200">ÚLTIMA VOLTA</div>}
+          {s.lapTimes.length > 0 && <div data-testid="lap-times" className="mt-1 border-t border-purple-400/20 pt-1 text-left text-[9px] text-purple-200">
+            {s.lapTimes.map((lapTime, index) => <div key={index}>Volta {index + 1}: <span className="font-mono">{formatTime(lapTime)}</span></div>)}
+            {s.bestLapTime !== null && <div className="font-bold text-cyan-200">Melhor: {formatTime(s.bestLapTime)}</div>}
+          </div>}
         </div>
       </div>
-      <button type="button" disabled={!s.item || s.roulette > 0 || pausedRef.current} onClick={() => useItem(raceRef.current)} aria-label={s.roulette > 0 ? 'Sorteando poder' : item ? `Usar ${item.name}` : 'Sem item'}
+      {s.playerFinishPosition !== null && s.remainingRacers > 0 && <div role="status" data-testid="finish-wait-overlay"
+        className="absolute top-[20%] left-1/2 -translate-x-1/2 panel rounded-2xl p-3 w-64 max-w-[90vw] text-left">
+        <div className="font-display text-xl text-orange-300">Chegou em {s.playerFinishPosition}º!</div>
+        <div className="text-xs text-purple-100">Seu tempo: <span className="font-mono">{formatTime(s.time)}</span></div>
+        <div className="mt-2 text-[9px] uppercase tracking-wider text-purple-300">Na bandeirada</div>
+        <ol className="mt-1 space-y-0.5 text-[10px]">
+          {s.finishers.map(finisher => <li key={finisher.id} className="flex justify-between gap-2">
+            <span className="truncate">{finisher.position}º {CHARACTERS.find(c => c.id === finisher.id)?.name}</span>
+            <span className="font-mono">{formatTime(finisher.time)}</span>
+          </li>)}
+        </ol>
+        <div className="mt-1 text-[10px] text-purple-300">Aguardando {s.remainingRacers} {s.remainingRacers === 1 ? 'monstro' : 'monstros'}.</div>
+      </div>}
+      <button type="button" disabled={!s.item || s.roulette > 0 || pausedRef.current || s.playerFinishPosition !== null} onClick={() => useItem(raceRef.current)} aria-label={s.playerFinishPosition !== null ? 'Corrida concluída' : s.roulette > 0 ? 'Sorteando poder' : item ? `Usar ${item.name}` : 'Sem item'}
         className={`absolute top-[4.5rem] right-3 md:top-16 panel rounded-2xl w-20 h-20 grid place-items-center pointer-events-auto transition-transform ${s.pickup ? 'scale-110 ring-4 ring-orange-300/70' : ''}`}
         data-testid="status-item" style={{ borderColor: item?.color }}>
         {item ? <div className={`flex flex-col items-center ${s.roulette > 0 ? 'item-roulette' : ''}`} style={{ color: item.color }}><ItemIcon id={item.id} className="w-8 h-8" /><span className="text-[9px] uppercase tracking-wider mt-0.5 text-center leading-tight px-1">{s.roulette > 0 ? 'Sorteando...' : item.name}</span>
@@ -254,6 +282,7 @@ export function ResultsScreen({ results, motorClass, playerId, onAgain, onChange
         <p className="text-xs uppercase tracking-[0.4em] text-purple-300 text-center">Resultado final</p>
         <h2 className="logo-text text-6xl text-center mb-2">Bandeirada!</h2>
         <p data-testid="result-motor-class" className="text-center text-cyan-200 text-sm mb-4">Velocidade do motor: {MOTOR_CLASSES[motorClass].label}</p>
+        {sorted.some(r => r.estimated) && <p data-testid="result-timeout-note" className="text-center text-xs text-orange-200 mb-3">Tempo de segurança esgotado. As posições restantes foram estimadas pelo progresso.</p>}
         <ol className="results-list space-y-1.5">
           {sorted.map(r => {
             const c = CHARACTERS.find(ch => ch.id === r.id);
@@ -264,7 +293,7 @@ export function ResultsScreen({ results, motorClass, playerId, onAgain, onChange
                 <span className="flex-1 font-semibold">{c?.name ?? `Corredor ${r.id}`}{r.id === playerId && <span className="block text-xs text-orange-200">Você</span>}</span>
                 <span className="text-right">
                   <span className="font-mono block">{formatTime(r.time)}</span>
-                  {r.estimated && <span className="text-[10px] uppercase tracking-wider text-purple-300">Tempo estimado</span>}
+                  {r.estimated && <span className="text-[10px] uppercase tracking-wider text-purple-300">Estimado · não concluiu</span>}
                 </span>
               </li>
             );

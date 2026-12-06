@@ -221,6 +221,9 @@ function CameraRig({ phase, raceRef }: { phase: Phase; raceRef: MutableRefObject
       const fx = Math.sin(yaw), fz = Math.cos(yaw);
       const back = (size.width < 768 ? 10 : 8.5) + (race.motorClass === 'turbo' ? 0.5 : 0);
       target.set(r.x - fx * back, r.y + 4.2, r.z - fz * back);
+      const shake = Math.min(0.13, r.hitFlash * 0.26);
+      target.x += Math.sin(t * 78) * shake;
+      target.y += Math.cos(t * 91) * shake * 0.45;
       const lookAhead = race.motorClass === 'turbo' ? 7.2 : 6;
       lookT.set(r.x + fx * lookAhead, r.y + 1.2, r.z + fz * lookAhead);
       if (race.countdown > 0) target.y += race.countdown * 0.6;

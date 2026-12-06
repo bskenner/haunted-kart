@@ -201,6 +201,8 @@ export interface Racer extends ArcadeRacer {
   lateralSpeed: number; steering: number; boostPower: number; offroad: boolean;
   wallCooldown: number; reverseHold: number; wrongWay: number; stumble: number;
   pickupFlash: number; useFlash: number; hitFlash: number;
+  lapTimes: number[]; lapStartedAt: number; lastLapTime: number | null; bestLapTime: number | null;
+  stuckTime: number; lastSafeProgress: number;
 }
 export type EventKind = 'countdown' | 'pickup' | 'use' | 'hit' | 'shield' | 'boost' | 'tier' | 'wall' | 'lap' | 'finalLap' | 'finish' | 'launch' | 'stumble' | 'hop' | 'bump' | 'draft' | 'pad';
 export interface RaceEvent { seq: number; type: EventKind; value?: number; item?: string }
@@ -222,6 +224,7 @@ export interface RaceState {
   aiTimers: number[]; itemHeld: boolean;
   events: RaceEvent[]; eventSeq: number; throttleHeld: boolean; launchAt: number | null;
   announcedLap: number;
+  leaderFinishTime: number | null;
   difficulty: Difficulty;
   motorClass: MotorClass;
 }
@@ -248,18 +251,129 @@ export function createRace(characterId: number, difficulty: Difficulty = 'normal
         item: null, finishTime: null,
         lateralSpeed: 0, steering: 0, boostPower: 1, offroad: false, wallCooldown: 0,
         reverseHold: 0, wrongWay: 0, stumble: 0, pickupFlash: 0, useFlash: 0, hitFlash: 0,
+        lapTimes: [], lapStartedAt: 0, lastLapTime: null, bestLapTime: null,
+        stuckTime: 0, lastSafeProgress: Math.max(0, progress),
       };
     }),
     time: 0, countdown: 3, finished: false, results: [], hazards: [], projectiles: [], difficulty, motorClass,
     boxes: [0.34, 0.50, 0.68, 0.84].flatMap(t => [-4, 0, 4].map(lane => ({ t, lane, cooldown: 0 }))),
     message: '', messageTime: 0, aiTimers: ids.map((_, i) => 7 + i * 1.8), itemHeld: false,
     events: [{ seq: 1, type: 'countdown', value: 3 }], eventSeq: 1, throttleHeld: false, launchAt: null,
-    announcedLap: 0,
+    announcedLap: 0, leaderFinishTime: null,
   };
 }
 function announce(race: RaceState, message: string) {
   race.message = message;
   race.messageTime = 2.5;
+}
+export function itemWeightsForPosition(position: number, total: number) {
+  const progress = total > 1 ? (position - 1) / (total - 1) : 0.5;
+  if (progress <= 0.2) return [0.12, 0.14, 0.28, 0.28, 0.18] as const;
+  if (progress >= 0.8) return [0.25, 0.26, 0.22, 0.13, 0.14] as const;
+  return [0.2, 0.2, 0.2, 0.2, 0.2] as const;
+}
+export function chooseItemForPosition(position: number, total: number, roll = Math.random()) {
+  const weights = itemWeightsForPosition(position, total);
+  let remainder = clamp(roll, 0, 0.999999) * weights.reduce((sum, weight) => sum + weight, 0);
+  for (let i = 0; i < weights.length - 1; i++) {
+    if (remainder < weights[i]) return ITEMS[i].id;
+    remainder -= weights[i];
+  }
+  return ITEMS[weights.length - 1].id;
+}
+function orderedRacers(racers: Racer[]) {
+  return [...racers].sort((a, b) => {
+    if (a.finishTime !== null && b.finishTime !== null) return a.finishTime - b.finishTime || a.id - b.id;
+    if (a.finishTime !== null) return -1;
+    if (b.finishTime !== null) return 1;
+    return b.progress - a.progress;
+  });
+}
+function finishRace(race: RaceState) {
+  race.finished = true;
+  race.results = orderedRacers(race.racers).map((r, i) => ({
+    id: r.id,
+    position: i + 1,
+    estimated: r.finishTime === null,
+    time: r.finishTime ?? race.time,
+  }));
+}
+function recordLapTimes(race: RaceState, racer: Racer, previousLaps: number) {
+  while (racer.completedLaps > previousLaps) {
+    const lapTime = Math.max(0, race.time - racer.lapStartedAt);
+    racer.lapTimes.push(lapTime);
+    racer.lastLapTime = lapTime;
+    if (racer.bestLapTime === null || lapTime < racer.bestLapTime) racer.bestLapTime = lapTime;
+    racer.lapStartedAt = race.time;
+    previousLaps++;
+  }
+}
+function respawnOnTrack(racer: Racer, progress: number, lane = 0) {
+  const safeProgress = Math.max(0, progress);
+  const pose = railPose(safeProgress, lane);
+  racer.progress = safeProgress;
+  racer.rawProgress = wrap(safeProgress, TRACK_LENGTH);
+  racer.lane = lane;
+  racer.x = pose.x; racer.y = pose.y; racer.z = pose.z;
+  racer.trackAngle = pose.trackAngle; racer.trackPitch = pose.trackPitch;
+  racer.heading = pose.heading;
+  racer.lateralSpeed = 0;
+  racer.offroad = false;
+}
+function recoverStalledRacer(race: RaceState, racer: Racer, isPlayer: boolean) {
+  if (isPlayer) {
+    const sectorStart = racer.completedLaps * TRACK_LENGTH + racer.checkpointIndex * TRACK_LENGTH / CHECKPOINT_COUNT;
+    const sectorEnd = racer.completedLaps * TRACK_LENGTH + (racer.checkpointIndex + 1) * TRACK_LENGTH / CHECKPOINT_COUNT;
+    respawnOnTrack(racer, clamp(racer.lastSafeProgress, sectorStart, sectorEnd));
+    announce(race, 'Retorno seguro! A corrida continua.');
+  } else {
+    racer.lane = 0;
+    syncRailPose(racer);
+  }
+  racer.speed = isPlayer ? 4 : Math.max(4, racer.speed);
+  racer.spin = 0; racer.slow = 0; racer.stumble = 0;
+  racer.stuckTime = 0;
+  racer.recovery = 0.6;
+  racer.wallCooldown = 0.5;
+}
+function moveFinishedPlayer(racer: Racer, dt: number, input: Input, motor: typeof MOTOR_CLASSES[keyof typeof MOTOR_CLASSES]) {
+  racer.hitFlash = Math.max(0, racer.hitFlash - dt);
+  racer.wallCooldown = Math.max(0, racer.wallCooldown - dt);
+  const steering = Number(input.left) - Number(input.right);
+  racer.steering = steering;
+  if (input.accelerate) racer.speed = Math.min(10, racer.speed + 12 * dt);
+  else if (input.brake) racer.speed = Math.max(-4, racer.speed - 18 * dt);
+  else racer.speed = Math.sign(racer.speed) * Math.max(0, Math.abs(racer.speed) - 7 * dt);
+  if (steering && Math.abs(racer.speed) > 0.4)
+    racer.heading = wrapAngle(racer.heading + steering * 0.88 * motor.steering * clamp(Math.abs(racer.speed) / 4, 0, 1) * dt);
+  const steps = Math.max(1, Math.ceil(Math.abs(racer.speed * dt) / 0.25));
+  const moveDt = dt / steps;
+  let reference = racer.rawProgress;
+  for (let i = 0; i < steps; i++) {
+    racer.x += Math.sin(racer.heading) * racer.speed * moveDt;
+    racer.z += Math.cos(racer.heading) * racer.speed * moveDt;
+    let projection = projectToTrack(racer.x, racer.z, reference);
+    reference = projection.progress;
+    if (Math.abs(projection.lane) > WALL_EDGE) {
+      const side = Math.sign(projection.lane);
+      const correction = projection.lane - side * WALL_EDGE;
+      racer.x -= Math.cos(projection.angle) * correction;
+      racer.z += Math.sin(projection.angle) * correction;
+      if (racer.wallCooldown === 0) {
+        racer.speed *= 0.75;
+        racer.wallCooldown = 0.35;
+        racer.hitFlash = Math.max(racer.hitFlash, 0.16);
+      }
+      projection = projectToTrack(racer.x, racer.z, reference);
+      reference = projection.progress;
+    }
+    racer.lane = projection.lane;
+    racer.y = projection.y;
+    racer.trackAngle = projection.angle;
+    racer.trackPitch = projection.pitch;
+  }
+  racer.rawProgress = reference;
+  racer.offroad = Math.abs(racer.lane) > ROAD_EDGE;
 }
 function hit(race: RaceState, racer: Racer, spin: boolean) {
   if (racer.finishTime !== null || racer.recovery > 0) return;
@@ -345,9 +459,14 @@ function stepRace(race: RaceState, dt: number, input: Input, manualPlayer: boole
   const difficulty = DIFFICULTIES[race.difficulty];
   const motor = MOTOR_CLASSES[race.motorClass];
   race.racers.forEach((racer, index) => {
-    if (racer.finishTime !== null) return;
+    if (racer.finishTime !== null) {
+      if (index === 0 && !race.finished && race.racers.some(r => r.finishTime === null))
+        moveFinishedPlayer(racer, dt, input, motor);
+      return;
+    }
     const stats = CHARACTERS[racer.id];
     const prevProgress = racer.progress;
+    const previousLaps = racer.completedLaps;
     racer.boost = Math.max(0, racer.boost - dt);
     if (racer.boost === 0) racer.boostPower = 1;
     racer.shield = Math.max(0, racer.shield - dt);
@@ -396,7 +515,8 @@ function stepRace(race: RaceState, dt: number, input: Input, manualPlayer: boole
       // Look ahead, take the inside gently and leave room to overtake.
       const distant = trackPoint(t + 0.045 * difficulty.racingLine * motor.speed);
       const bend = Math.atan2(Math.sin(distant.angle - p.angle), Math.cos(distant.angle - p.angle));
-      let targetLane = Math.sin(index * 2.3) * 0.85 + clamp(bend * 4.5 * difficulty.racingLine, -2.2, 2.2);
+      const spread = Math.sin(index * 2.3 + Math.sin(race.time * 0.18 + index) * 0.35) * 1.05;
+      let targetLane = spread + clamp(bend * 4.5 * difficulty.racingLine, -2.2, 2.2);
       const itemLookAhead = 26 * motor.speed;
       let nearest = itemLookAhead;
       if (!racer.item) for (const box of race.boxes) {
@@ -442,7 +562,7 @@ function stepRace(race: RaceState, dt: number, input: Input, manualPlayer: boole
       if (racer.drifting && !drifting) {
         const tier = driftTier(racer.driftCharge);
         if (tier && racer.spin === 0 && !racer.offroad) {
-          boost(race, racer, tier === 2 ? 1.7 : 0.9, tier === 2 ? 1.46 : 1.24, tier);
+          boost(race, racer, tier === 2 ? 1.9 : 1.05, tier === 2 ? 1.5 : 1.28, tier);
           announce(race, tier === 2 ? 'Super miniturbo! Impulso máximo!' : 'Miniturbo! Impulso azul!');
         }
         racer.driftCharge = 0;
@@ -513,6 +633,7 @@ function stepRace(race: RaceState, dt: number, input: Input, manualPlayer: boole
             racer.speed *= 0.72;
             racer.wallCooldown = 0.55;
             wallHitThisStep = true;
+            racer.hitFlash = Math.max(racer.hitFlash, 0.16);
             emit(race, 'wall');
           }
         }
@@ -529,9 +650,21 @@ function stepRace(race: RaceState, dt: number, input: Input, manualPlayer: boole
         ? Math.min(2, racer.wrongWay + dt) : Math.max(0, racer.wrongWay - dt * 3);
     } else {
       racer.progress += racer.speed * dt;
+      racer.completedLaps = clamp(Math.floor(Math.max(0, racer.progress) / TRACK_LENGTH), 0, 3);
       syncRailPose(racer);
       racer.offroad = Math.abs(racer.lane) > ROAD_EDGE;
       racer.wrongWay = racer.speed < -1 ? Math.min(2, racer.wrongWay + dt) : Math.max(0, racer.wrongWay - dt * 3);
+    }
+    recordLapTimes(race, racer, previousLaps);
+    if (!racer.offroad && racer.wrongWay < 0.35 && racer.progress >= racer.lastSafeProgress)
+      racer.lastSafeProgress = racer.progress;
+    const progressGain = racer.progress - prevProgress;
+    const stalled = isManualPlayer
+      ? input.accelerate && progressGain < 0.03 && (Math.abs(racer.speed) < 4 || Math.abs(racer.lane) > ROAD_EDGE)
+      : index > 0 && (progressGain < 0.02 || Math.abs(racer.lane) > ROAD_EDGE);
+    racer.stuckTime = stalled ? racer.stuckTime + dt : Math.max(0, racer.stuckTime - dt * 2);
+    if (racer.stuckTime >= (isManualPlayer ? 4 : 3)) {
+      recoverStalledRacer(race, racer, isManualPlayer);
     }
     const currentTrackT = racer.progress / TRACK_LENGTH;
     if (racer.speed > 5 && racer.padCooldown === 0 && BOOST_PADS.some(pad =>
@@ -544,7 +677,8 @@ function stepRace(race: RaceState, dt: number, input: Input, manualPlayer: boole
       // Crossing test avoids skipping a box at low frame rates.
       const crossed = crossedMarker(prevProgress, racer.progress, box.t, TRACK_LENGTH);
       if (box.cooldown === 0 && !racer.item && crossed && Math.abs(racer.lane - box.lane) < 1.7) {
-        racer.item = ITEMS[Math.floor(Math.random() * ITEMS.length)].id;
+        const position = 1 + race.racers.filter(other => other !== racer && other.progress > racer.progress).length;
+        racer.item = chooseItemForPosition(position, race.racers.length);
         box.cooldown = 4;
         racer.pickupFlash = 0.8;
         racer.roulette = 0.85;
@@ -563,7 +697,14 @@ function stepRace(race: RaceState, dt: number, input: Input, manualPlayer: boole
     if (racer.progress >= TRACK_LENGTH * 3) {
       racer.finishTime = race.time - (racer.progress - TRACK_LENGTH * 3) / Math.max(1, racer.speed);
       racer.progress = TRACK_LENGTH * 3;
-      if (index === 0) emit(race, 'finish');
+      racer.completedLaps = 3;
+      if (race.leaderFinishTime === null || racer.finishTime < race.leaderFinishTime)
+        race.leaderFinishTime = racer.finishTime;
+      if (index === 0) {
+        const position = orderedRacers(race.racers).findIndex(r => r === racer) + 1;
+        emit(race, 'finish', position);
+        announce(race, `Chegou em ${position}º! ${formatTime(racer.finishTime)}.`);
+      }
     } else if (index === 0) {
       const lap = Math.floor(racer.progress / TRACK_LENGTH);
       if (lap > race.announcedLap && lap > 0) {
@@ -602,21 +743,12 @@ function stepRace(race: RaceState, dt: number, input: Input, manualPlayer: boole
   race.hazards.forEach(h => { h.life -= dt; });
   race.hazards = race.hazards.filter(h => h.life > 0);
   race.projectiles = race.projectiles.filter(p => p.life > 0);
-  if (race.racers[0].finishTime !== null && race.racers.some(r => r.finishTime === null)) {
-    race.message = 'Você terminou! Aguardando os outros monstros...';
-    race.messageTime = 1;
-  }
   if (race.racers.every(r => r.finishTime !== null)) {
-    race.finished = true;
-    const ordered = [...race.racers].sort((a, b) => {
-      if (a.finishTime !== null && b.finishTime !== null) return a.finishTime - b.finishTime;
-      if (a.finishTime !== null) return -1;
-      if (b.finishTime !== null) return 1;
-      return b.progress - a.progress;
-    });
-    race.results = ordered.map((r, i) => ({
-      id: r.id, position: i + 1, estimated: false, time: r.finishTime!,
-    }));
+    finishRace(race);
+  } else if (race.leaderFinishTime !== null && race.time >= race.leaderFinishTime + 60) {
+    finishRace(race);
+    race.message = 'Tempo limite! As posições restantes foram estimadas.';
+    race.messageTime = 4;
   }
 }
 export function formatTime(seconds: number) {
