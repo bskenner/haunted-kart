@@ -161,7 +161,19 @@ function crossedCheckpoint(beforeX: number, beforeZ: number, afterX: number, aft
   const x = beforeX + (afterX - beforeX) * ratio;
   const z = beforeZ + (afterZ - beforeZ) * ratio;
   const laneAtGate = (x - gate.x) * Math.cos(gate.angle) - (z - gate.z) * Math.sin(gate.angle);
-  return Math.abs(laneAtGate) <= ROAD_EDGE;
+  return Math.abs(laneAtGate) <= WALL_EDGE + 0.05;
+}
+function signedTrackDelta(a: number, b: number) {
+  let delta = a - b;
+  if (delta > TRACK_LENGTH / 2) delta -= TRACK_LENGTH;
+  if (delta < -TRACK_LENGTH / 2) delta += TRACK_LENGTH;
+  return delta;
+}
+function awardNextCheckpoint(racer: Racer) {
+  if (racer.checkpointIndex === CHECKPOINT_COUNT - 1) {
+    racer.completedLaps = Math.min(3, racer.completedLaps + 1);
+    racer.checkpointIndex = 0;
+  } else racer.checkpointIndex++;
 }
 function updatePlayerTrackState(
   racer: Racer,
@@ -175,11 +187,11 @@ function updatePlayerTrackState(
   racer.trackAngle = projection.angle;
   racer.trackPitch = projection.pitch;
   const nextGate = (racer.checkpointIndex + 1) * TRACK_LENGTH / CHECKPOINT_COUNT;
-  if (crossedCheckpoint(beforeX, beforeZ, racer.x, racer.z, nextGate)) {
-    if (racer.checkpointIndex === CHECKPOINT_COUNT - 1) {
-      racer.completedLaps = Math.min(3, racer.completedLaps + 1);
-      racer.checkpointIndex = 0;
-    } else racer.checkpointIndex++;
+  const pastGate = signedTrackDelta(projection.progress, nextGate);
+  const atGate = Math.abs(projection.lane) <= WALL_EDGE + 0.05
+    && pastGate >= 0 && pastGate <= TRACK_LENGTH / CHECKPOINT_COUNT * 0.45;
+  if (crossedCheckpoint(beforeX, beforeZ, racer.x, racer.z, nextGate) || atGate) {
+    awardNextCheckpoint(racer);
   }
   const sectorStart = racer.checkpointIndex * TRACK_LENGTH / CHECKPOINT_COUNT;
   const sectorEnd = (racer.checkpointIndex + 1) * TRACK_LENGTH / CHECKPOINT_COUNT;
@@ -324,7 +336,9 @@ function recoverStalledRacer(race: RaceState, racer: Racer, isPlayer: boolean) {
   if (isPlayer) {
     const sectorStart = racer.completedLaps * TRACK_LENGTH + racer.checkpointIndex * TRACK_LENGTH / CHECKPOINT_COUNT;
     const sectorEnd = racer.completedLaps * TRACK_LENGTH + (racer.checkpointIndex + 1) * TRACK_LENGTH / CHECKPOINT_COUNT;
-    respawnOnTrack(racer, clamp(racer.lastSafeProgress, sectorStart, sectorEnd));
+    const dest = clamp(racer.lastSafeProgress, sectorStart, sectorEnd);
+    const spawn = dest >= sectorEnd - 3 ? Math.max(sectorStart, sectorEnd - 2.4) : dest;
+    respawnOnTrack(racer, spawn);
     announce(race, 'Retorno seguro! A corrida continua.');
   } else {
     racer.lane = 0;
@@ -660,7 +674,8 @@ function stepRace(race: RaceState, dt: number, input: Input, manualPlayer: boole
       racer.lastSafeProgress = racer.progress;
     const progressGain = racer.progress - prevProgress;
     const stalled = isManualPlayer
-      ? input.accelerate && progressGain < 0.03 && (Math.abs(racer.speed) < 4 || Math.abs(racer.lane) > ROAD_EDGE)
+      ? racer.finishTime === null && race.countdown === 0 && progressGain < 0.04
+        && racer.wrongWay < 0.35 && (input.accelerate || Math.abs(racer.speed) > 2)
       : index > 0 && (progressGain < 0.02 || Math.abs(racer.lane) > ROAD_EDGE);
     racer.stuckTime = stalled ? racer.stuckTime + dt : Math.max(0, racer.stuckTime - dt * 2);
     if (racer.stuckTime >= (isManualPlayer ? 4 : 3)) {

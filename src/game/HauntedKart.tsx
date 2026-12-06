@@ -7,7 +7,7 @@ import { Scene, type Phase } from './scene';
 import { HUD, Instructions, PauseButton, PauseOverlay, ResultsScreen, SelectScreen, TitleScreen, TopBar, TouchControls } from './ui';
 import { audio } from './audio';
 import { KEY_MAP as keyMap } from './controls';
-import { loadDifficulty, saveDifficulty, type Difficulty } from './arcade';
+import { BOOST_PADS, KART_COLLISION_RADIUS, loadDifficulty, saveDifficulty, type Difficulty } from './arcade';
 import { loadMotorClass, saveMotorClass, type MotorClass } from './motors';
 
 function hasWebGL() {
@@ -26,8 +26,14 @@ function menuFocusableItems(surface: HTMLElement | null) {
     : [];
 }
 
+function isAutotest() {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('autotest');
+}
 function preferredRenderDpr() {
   if (typeof window === 'undefined') return 1;
+  // Headless playtests often run under software GL; a lighter buffer keeps the
+  // simulation closer to a real 60 fps machine without changing normal play.
+  if (isAutotest()) return 0.5;
   return Math.min(2, Math.max(1, window.devicePixelRatio || 1));
 }
 
@@ -94,6 +100,39 @@ export default function HauntedKart() {
     setHelp(false);
     if (phase === 'race' && !helpWasPaused.current) setPause(false);
   }, [phase, setPause]);
+
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (!isAutotest()) return;
+    const api = {
+      diagnostics: () => audio.diagnostics(),
+      snapshot: () => {
+        const race = raceRef.current;
+        return {
+          phase,
+          paused: pausedRef.current,
+          finished: race.finished,
+          time: race.time,
+          countdown: race.countdown,
+          pads: BOOST_PADS,
+          kartRadius: KART_COLLISION_RADIUS,
+          results: race.results,
+          racers: race.racers.map(r => ({
+            id: r.id, progress: r.progress, x: r.x, z: r.z, lane: r.lane,
+            heading: r.heading, trackAngle: r.trackAngle,
+            speed: r.speed, finishTime: r.finishTime, stuckTime: r.stuckTime,
+            checkpointIndex: r.checkpointIndex, completedLaps: r.completedLaps,
+          })),
+        };
+      },
+    };
+    (window as Window & { __hkAutotest?: typeof api }).__hkAutotest = api;
+    return () => {
+      const host = window as Window & { __hkAutotest?: typeof api };
+      if (host.__hkAutotest === api) delete host.__hkAutotest;
+    };
+  }, [phase]);
 
   useEffect(() => {
     audio.setScene(phase === 'race' ? 'race' : phase === 'results' ? 'results' : 'menu');
@@ -237,7 +276,7 @@ export default function HauntedKart() {
   return (
     <KeyboardControls map={keyMap}>
       <div className="relative w-full h-[100dvh] overflow-hidden night-bg noise no-select">
-        <Canvas dpr={renderDpr} gl={{ antialias: true, powerPreference: 'high-performance', stencil: false }} camera={{ fov: 60, near: 0.1, far: 500, position: [0, 40, 60] }} onCreated={({ gl }) => {
+        <Canvas dpr={renderDpr} gl={{ antialias: !isAutotest(), powerPreference: 'high-performance', stencil: false }} camera={{ fov: 60, near: 0.1, far: 500, position: [0, 40, 60] }} onCreated={({ gl }) => {
           gl.outputColorSpace = THREE.SRGBColorSpace;
           gl.toneMapping = THREE.ACESFilmicToneMapping;
           gl.toneMappingExposure = 1.12;

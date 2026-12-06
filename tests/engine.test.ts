@@ -843,3 +843,57 @@ test('items favor recovery tools when the racer is behind', () => {
   const trailing = chooseItemForPosition(6, 6, 0.05);
   assert.ok(trailing === 'bats' || trailing === 'pumpkin' || trailing === 'ghost', trailing);
 });
+test('checkpoint gates also count when crossed along the outer curb', () => {
+  const race = isolated(), p = race.racers[0];
+  const gate = TRACK_LENGTH / CHECKPOINT_COUNT;
+  setOnTrack(p, gate - 0.8, ROAD_EDGE + 0.5);
+  p.speed = 10;
+  p.heading = p.trackAngle;
+  run(race, 0.25, gas);
+  assert.equal(p.checkpointIndex, 1, `curb crossing should award the gate, got ${p.checkpointIndex} at ${p.progress}`);
+  assert.ok(p.progress >= gate);
+});
+test('a missed thin gate is recovered once the kart is past it inside the walls', () => {
+  const race = isolated(), p = race.racers[0];
+  const gate = TRACK_LENGTH / CHECKPOINT_COUNT * 3;
+  setOnTrack(p, gate + 4, 1);
+  p.checkpointIndex = 2;
+  p.progress = gate;
+  p.rawProgress = gate;
+  p.lastSafeProgress = gate;
+  p.speed = 8;
+  updateRace(race, 1 / 60, gas);
+  assert.equal(p.checkpointIndex, 3);
+  assert.ok(p.progress > gate);
+});
+test('cutting a full sector still cannot skip a checkpoint', () => {
+  const race = isolated(), p = race.racers[0];
+  const remote = trackPoint(0.4);
+  p.x = remote.x; p.z = remote.z;
+  updateRace(race, 1 / 60, coast);
+  assert.equal(p.checkpointIndex, 0);
+  assert.ok(p.progress <= TRACK_LENGTH / CHECKPOINT_COUNT + 0.01);
+});
+test('a player who stops making progress on-road is respawned and can continue', () => {
+  const race = ready();
+  race.boxes = [];
+  const p = race.racers[0];
+  const gate = TRACK_LENGTH / CHECKPOINT_COUNT * 3;
+  setOnTrack(p, gate - 0.05, 0);
+  p.checkpointIndex = 2;
+  p.progress = gate;
+  p.lastSafeProgress = gate;
+  p.speed = 8;
+  // Keep the kart moving but refuse to award a further gate by holding it at the
+  // sector end: after the catch-up fix this still covers the stall timer if
+  // progress remains capped for any other reason. Simulate a freeze with a wall
+  // ram that yields no progress for four seconds.
+  p.heading = p.trackAngle + Math.PI / 2;
+  run(race, 4.1, gas);
+  assert.ok(p.stuckTime < 4, `recovery should reset stuck time, got ${p.stuckTime}`);
+  assert.ok(Math.abs(p.lane) <= ROAD_EDGE, `respawned on road, lane ${p.lane}`);
+  const before = p.progress;
+  p.heading = p.trackAngle;
+  run(race, 1, gas);
+  assert.ok(p.progress > before, 'player advances after a progress-stall respawn');
+});
