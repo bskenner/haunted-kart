@@ -144,6 +144,21 @@ if (!process.argv.includes('--mobile-only')) {
     await keyboardPage.keyboard.press('Space');
     await expect(keyboardPage.getByTestId('race-hud')).toBeVisible();
     await expect(keyboardPage.getByTestId('text-countdown')).toBeVisible();
+    await expect(keyboardPage.getByTestId('race-hud')).toHaveAttribute('data-item', '');
+    await expect(keyboardPage.getByTestId('race-hud')).toHaveAttribute('data-drift-direction', '0');
+    await expect(keyboardPage.getByTestId('text-speed')).toHaveText('0');
+
+    await keyboardPage.reload({ waitUntil: 'networkidle' });
+    await expect(play).toBeFocused();
+    await keyboardPage.keyboard.press('Enter');
+    await expect(keyboardPage.getByTestId('button-race')).toBeFocused();
+    await keyboardPage.keyboard.press('Shift+Tab');
+    await keyboardPage.keyboard.press('Shift+Tab');
+    await keyboardPage.keyboard.press('Shift+Tab');
+    await expect(keyboardPage.getByTestId('button-character-5')).toBeFocused();
+    await keyboardPage.keyboard.press('Enter');
+    await expect(keyboardPage.getByTestId('race-hud')).toBeVisible();
+    await expect(keyboardPage.getByTestId('text-countdown')).toBeVisible();
     expect(errors).toEqual([]);
   });
   await keyboardContext.close();
@@ -389,6 +404,8 @@ await check('Complete keyboard race and six-row results', async () => {
   const used = new Set();
   const laps = new Set();
   let lastLap = '';
+  let finishOverlaySeen = false;
+  let waitingPauseChecked = false;
   const start = Date.now();
   while (!(await page.getByTestId('button-race-again').isVisible()) && Date.now() - start < 360000) {
     const lap = await page.getByTestId('text-lap').innerText().catch(() => '');
@@ -397,9 +414,35 @@ await check('Complete keyboard race and six-row results', async () => {
       console.log('Lap', lap, 'timer', await page.getByTestId('text-timer').innerText());
       lastLap = lap; await shot(page, `race-lap-${lap[0]}`);
     }
+    if (lap === '3/3') await expect(page.getByTestId('last-lap-indicator')).toBeVisible();
+    if (Number.parseInt(lap, 10) > 1) {
+      await expect(page.getByTestId('lap-times')).toContainText('Volta 1:');
+      await expect(page.getByTestId('lap-times')).toContainText('Melhor:');
+    }
+    const finishOverlay = page.getByTestId('finish-wait-overlay');
+    if (await finishOverlay.isVisible().catch(() => false)) {
+      finishOverlaySeen = true;
+      const overlayText = await finishOverlay.innerText();
+      expect(overlayText).toMatch(/Chegou em \d+º!/);
+      expect(overlayText).toContain('Na bandeirada');
+      expect(overlayText).toContain('Aguardando');
+      if (!waitingPauseChecked) {
+        await page.evaluate(() => { if (window.__hauntedKartPlaytestDriver) window.__hauntedKartPlaytestDriver.active = false; });
+        await page.keyboard.up('ArrowUp');
+        await page.keyboard.press('Escape');
+        await expect(page.getByTestId('button-resume')).toBeVisible();
+        const waitingTime = await hud.getAttribute('data-race-time');
+        await page.waitForTimeout(350);
+        await expect(hud).toHaveAttribute('data-race-time', waitingTime);
+        await page.keyboard.press('Enter');
+        await expect(finishOverlay).toBeVisible();
+        waitingPauseChecked = true;
+      }
+    }
     const item = await hud.getAttribute('data-item').catch(() => '');
     rouletteSeen ||= await hud.getAttribute('data-roulette').catch(() => '') === 'true';
-    if (item && await hud.getAttribute('data-item-ready') === 'true') {
+    if (item && await hud.getAttribute('data-item-ready') === 'true'
+      && await hud.getAttribute('data-player-finished') !== 'true') {
       const useEvent = `use:${item}`;
       const usesBefore = (await diagnostics(page)).eventCounts[useEvent] ?? 0;
       await page.keyboard.press('Space');
@@ -407,7 +450,14 @@ await check('Complete keyboard race and six-row results', async () => {
       usedItems++; used.add(item);
       console.log('Used item', item);
       const next = ['bats', 'pumpkin', 'ghost', 'bones', 'slime'].findIndex(i => !used.has(i));
-      await page.evaluate(index => { Math.random = () => (Math.max(0, index) + 0.1) / 5; }, next);
+      await page.evaluate(async index => {
+        const { itemWeightsForPosition } = await import('/src/game/engine.ts');
+        const position = Number.parseInt(document.querySelector('[data-testid="text-position"]')?.textContent ?? '1', 10) || 1;
+        const weights = itemWeightsForPosition(position, 6);
+        const roll = weights.slice(0, Math.max(0, index)).reduce((sum, weight) => sum + weight, 0)
+          + weights[Math.max(0, index)] * 0.5;
+        Math.random = () => roll;
+      }, next);
     }
     await page.waitForTimeout(100);
   }
@@ -417,7 +467,13 @@ await check('Complete keyboard race and six-row results', async () => {
   await page.keyboard.up('ArrowUp');
   await expect(page.getByTestId('button-race-again')).toBeVisible();
   await expect(page.locator('[data-testid^="row-result-"]')).toHaveCount(6);
-  await expect(page.getByText('Tempo estimado')).toHaveCount(0);
+  const estimatedCount = await page.getByText('Estimado · não concluiu').count();
+  if (estimatedCount > 0) {
+    await expect(page.getByTestId('result-timeout-note')).toBeVisible();
+    console.log('PASS Safety timeout marked incomplete racers', estimatedCount);
+  }
+  console.log('Results standings', JSON.stringify(await page.locator('[data-testid^="row-result-"]').allInnerTexts()));
+  expect([...laps]).toEqual(expect.arrayContaining(['1/3', '2/3', '3/3']));
   await expect(page.getByTestId('button-race-again')).toBeFocused();
   await assertMenuFitsAll(page, '[data-menu-surface="results"]', '.results-panel');
   await page.keyboard.press('ArrowDown');
@@ -432,7 +488,7 @@ await check('Complete keyboard race and six-row results', async () => {
   expect(sound.engineNodes).toBe(engineNodeCount);
   console.log('Audio and render evidence', JSON.stringify({ ...sound,
     render: await page.locator('canvas').evaluate(c => ({ ...c.dataset })) }));
-  console.log('Race evidence', JSON.stringify({ laps: [...laps], usedItems, used: [...used], elapsed: Date.now() - start }));
+  console.log('Race evidence', JSON.stringify({ laps: [...laps], usedItems, used: [...used], finishOverlaySeen, waitingPauseChecked, elapsed: Date.now() - start }));
   expect([...used].sort()).toEqual(['bats', 'pumpkin', 'ghost', 'bones', 'slime'].sort());
   expect(rouletteSeen).toBe(true);
   const raceKeys = await page.evaluate(() => window.__preventedKeys.filter(k => k.racing));
@@ -504,8 +560,13 @@ await check('Touch controls on a phone viewport', async () => {
   await touch([gas]);
   await expect.poll(async () => Number(await mobile.getByTestId('text-speed').innerText()), { timeout: 45000 }).toBeGreaterThan(25);
   await touch([]);
+  const before = Number(await mobile.getByTestId('text-speed').innerText());
+  await touch([brake]); await mobile.waitForTimeout(450); await touch([]);
+  const after = Number(await mobile.getByTestId('text-speed').innerText());
+  expect(after).toBeLessThan(before);
+  console.log('Touch brake', { before, after });
   for (const [key, point] of [['left', left], ['right', right], ['drift', drift]]) {
-    await touch([gas, point]);
+    await touch([point]);
     await expect(mobile.getByTestId(`touch-${key}`)).toHaveClass(/scale-90/);
     await touch([]);
   }
@@ -514,11 +575,6 @@ await check('Touch controls on a phone viewport', async () => {
   await expect(mobile.getByTestId('text-speed')).toBeInViewport({ ratio: 1 });
   await expect(mobile.getByTestId('touch-item')).toBeVisible();
   await mobile.getByTestId('touch-item').tap();
-  const before = Number(await mobile.getByTestId('text-speed').innerText());
-  await touch([brake]); await mobile.waitForTimeout(1800); await touch([]);
-  const after = Number(await mobile.getByTestId('text-speed').innerText());
-  expect(after).toBeLessThan(before);
-  console.log('Touch brake', { before, after });
   if (process.argv.includes('--handling')) {
     await touch([brake]);
     await expect(mobile.getByTestId('warning-wrong-way')).toBeVisible({ timeout: 20000 });

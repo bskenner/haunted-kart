@@ -4,7 +4,8 @@ import * as THREE from 'three';
 import { KEY_MAP } from '../src/game/controls.ts';
 import { BOOST_PADS, bumpRacers, DIFFICULTIES, KART_COLLISION_RADIUS, loadDifficulty, saveDifficulty, updateDraft } from '../src/game/arcade.ts';
 import { MOTOR_CLASSES } from '../src/game/motors.ts';
-import { CHARACTERS, ITEMS, TRACK_LENGTH, START_STRAIGHT_LENGTH, CHECKPOINT_COUNT, WALL_EDGE, ROAD_EDGE, driftTier, createRace, updateRace, useItem, trackPoint, projectToTrack, type Input } from '../src/game/engine.ts';
+import { trackVisualWidths } from '../src/game/track-visuals.ts';
+import { CHARACTERS, ITEMS, TRACK_LENGTH, START_STRAIGHT_LENGTH, CHECKPOINT_COUNT, WALL_EDGE, ROAD_EDGE, chooseItemForPosition, driftTier, createRace, updateRace, useItem, trackPoint, projectToTrack, type Input } from '../src/game/engine.ts';
 
 const gas: Input = { accelerate: true, brake: false, left: false, right: false, drift: false, item: false };
 const coast: Input = { ...gas, accelerate: false };
@@ -103,12 +104,14 @@ test('item boxes grant all five items, disappear on collection and respawn', () 
         `item row at ${t} must be on the circuit curves`);
     }
     for (let i = 0; i < ITEMS.length; i++) {
-      Math.random = () => (i + 0.1) / ITEMS.length;
+      const roll = (i + 0.1) / ITEMS.length;
+      Math.random = () => roll;
       const race = ready();
+      race.racers.slice(1).forEach(r => { r.finishTime = 1; r.progress = 0; });
       const box = race.boxes[0];
       setOnTrack(race.racers[0], box.t * TRACK_LENGTH - 1, box.lane);
       updateRace(race, 1 / 60, coast);
-      assert.equal(race.racers[0].item, ITEMS[i].id);
+      assert.equal(race.racers[0].item, chooseItemForPosition(1, 6, roll));
       assert.ok(box.cooldown > 0);
       run(race, 4.1, coast);
       assert.equal(box.cooldown, 0);
@@ -167,6 +170,8 @@ test('AI stay on the road and sometimes use collected items', () => {
   race.aiTimers[1] = 0;
   updateRace(race, 1 / 60, gas);
   assert.ok(race.racers[1].shield > 0);
+  // Keep later AI item attacks from making the road-following check random.
+  race.aiTimers.fill(10000);
   run(race, 25);
   assert.ok(race.racers.slice(1).every(r => Math.abs(r.lane) <= 3.5 && r.progress > 200));
 });
@@ -210,6 +215,34 @@ test('the circuit has one long start straight and curved remaining sections', ()
     const before = trackPoint(t - 0.01), after = trackPoint(t + 0.01);
     assert.ok(Math.abs(angleDelta(before.angle, after.angle)) > 0.08, `section at ${t} should curve`);
   }
+});
+test('tight south-hook visuals taper the road and curbs without crossing', () => {
+  const count = 500;
+  const samples = Array.from({ length: count }, (_, i) => trackPoint(i / count));
+  let tightest = { index: 0, widths: trackVisualWidths(samples[count - 1], samples[0], samples[1]) };
+  for (let i = 0; i < count; i++) {
+    const widths = trackVisualWidths(samples[(i - 1 + count) % count], samples[i], samples[(i + 1) % count]);
+    if (widths.radius < tightest.widths.radius) tightest = { index: i, widths };
+    if (widths.radius < 10) {
+      const positiveCurbOuter = widths.positiveRoadHalf - 0.1 + widths.positiveCurbWidth;
+      const negativeCurbOuter = widths.negativeRoadHalf - 0.1 + widths.negativeCurbWidth;
+      assert.ok(positiveCurbOuter < widths.radius - 0.4, `positive curb folds at sample ${i}`);
+      assert.ok(negativeCurbOuter < widths.radius - 0.4, `negative curb folds at sample ${i}`);
+    }
+  }
+
+  assert.ok(Math.abs(tightest.index / count - 0.948) < 0.02, 'the tightest point remains the existing south hook');
+  assert.ok(tightest.widths.radius < 2.2);
+  assert.ok(tightest.widths.positiveRoadHalf < 2);
+  assert.ok(tightest.widths.negativeRoadHalf < 2);
+  assert.ok(tightest.widths.positiveCurbWidth < 0.9);
+  assert.ok(tightest.widths.negativeCurbWidth < 0.9);
+
+  const straight = trackVisualWidths(samples[49], samples[50], samples[51]);
+  assert.equal(straight.positiveRoadHalf, 7.5);
+  assert.equal(straight.negativeRoadHalf, 7.5);
+  assert.equal(straight.positiveCurbWidth, 0.9);
+  assert.equal(straight.negativeCurbWidth, 0.9);
 });
 test('referenced projection advances locally through the tight south hook', () => {
   const reference = 0.86 * TRACK_LENGTH;
@@ -727,4 +760,86 @@ test('both motor classes finish all three laps at every difficulty without stuck
     const times = race.results.map(r => r.time);
     assert.ok(Math.max(...times) - Math.min(...times) < 25, 'AI must stay within a reasonable finishing spread');
   }
+});
+test('player finishing early does not end the race or open results', () => {
+  const race = ready();
+  race.boxes = [];
+  race.racers.slice(1).forEach(r => { r.progress = TRACK_LENGTH * 2.4; r.speed = 8; });
+  setOnTrack(race.racers[0], TRACK_LENGTH * 3 - 0.4);
+  race.racers[0].speed = 28;
+  updateRace(race, 1 / 60, gas);
+  assert.ok(race.racers[0].finishTime !== null);
+  assert.equal(race.finished, false);
+  assert.equal(race.results.length, 0);
+  assert.match(race.message, /Chegou em 1º/);
+  const heading = race.racers[0].heading;
+  const x = race.racers[0].x;
+  run(race, 0.4, { ...gas, left: true });
+  assert.equal(race.finished, false);
+  assert.ok(race.racers.slice(1).some(r => r.finishTime === null));
+  assert.ok(Math.abs(race.racers[0].heading - heading) > 0.02 || Math.hypot(race.racers[0].x - x, 0) > 0.05, 'finished player can still drive');
+});
+test('results appear as soon as the player is the last to finish', () => {
+  const race = ready();
+  race.boxes = [];
+  race.racers.slice(1).forEach((r, i) => {
+    r.finishTime = 40 + i;
+    r.progress = TRACK_LENGTH * 3;
+    r.completedLaps = 3;
+  });
+  race.leaderFinishTime = 40;
+  race.time = 55;
+  setOnTrack(race.racers[0], TRACK_LENGTH * 3 - 0.4);
+  race.racers[0].speed = 28;
+  updateRace(race, 1 / 60, gas);
+  assert.ok(race.racers[0].finishTime !== null);
+  assert.equal(race.finished, true);
+  assert.equal(race.results.length, 6);
+  assert.ok(race.results.every(r => !r.estimated && Number.isFinite(r.time)));
+  assert.equal(race.results.find(r => r.id === race.racers[0].id)?.position, 6);
+});
+test('a stuck AI is respawned on the track and can keep moving', () => {
+  const race = ready();
+  race.boxes = [];
+  const ai = race.racers[1];
+  setOnTrack(ai, TRACK_LENGTH * 0.2, 0);
+  ai.speed = 0;
+  ai.lane = ROAD_EDGE + 1.5;
+  ai.stuckTime = 3;
+  const before = ai.progress;
+  updateRace(race, 1 / 60, gas, false);
+  assert.ok(ai.stuckTime < 3, 'stuck timer resets after recovery');
+  assert.ok(Math.abs(ai.lane) <= ROAD_EDGE, `respawned on road, lane ${ai.lane}`);
+  assert.ok(ai.speed >= 4);
+  run(race, 1, gas, 1 / 60, false);
+  assert.ok(ai.progress > before, 'AI advances after respawn');
+});
+test('safety timeout ranks unfinished karts by progress and marks them estimated', () => {
+  const race = ready();
+  race.boxes = [];
+  race.racers[0].finishTime = 50;
+  race.racers[0].progress = TRACK_LENGTH * 3;
+  race.racers[0].completedLaps = 3;
+  race.leaderFinishTime = 50;
+  race.time = 50 + 59.9;
+  race.racers[1].progress = TRACK_LENGTH * 2.8;
+  race.racers[2].progress = TRACK_LENGTH * 1.1;
+  race.racers.slice(3).forEach((r, i) => { r.progress = TRACK_LENGTH * (2.2 - i * 0.2); });
+  updateRace(race, 0.2, coast);
+  assert.equal(race.finished, true);
+  assert.equal(race.results.length, 6);
+  const player = race.results.find(r => r.id === race.racers[0].id)!;
+  assert.equal(player.estimated, false);
+  assert.equal(player.position, 1);
+  const unfinished = race.results.filter(r => r.id !== race.racers[0].id);
+  assert.ok(unfinished.every(r => r.estimated));
+  const second = race.results.find(r => r.id === race.racers[1].id)!;
+  const lastish = race.results.find(r => r.id === race.racers[2].id)!;
+  assert.ok(second.position < lastish.position, 'higher progress ranks ahead');
+  assert.match(race.message, /estimad/i);
+});
+test('items favor recovery tools when the racer is behind', () => {
+  assert.equal(chooseItemForPosition(1, 6, 0), 'bats');
+  const trailing = chooseItemForPosition(6, 6, 0.05);
+  assert.ok(trailing === 'bats' || trailing === 'pumpkin' || trailing === 'ghost', trailing);
 });

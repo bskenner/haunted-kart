@@ -15,14 +15,14 @@ A pista tem apenas uma reta longa de largada e chegada; o restante é cheio de c
 
 O kart do jogador não se alinha automaticamente às curvas: a direção muda somente com o volante e a derrapagem iniciada pelo jogador. O contato com trilhos e outros karts reduz o impulso e separa os corpos sem girar o kart por você.
 
+Cada corrida tem três voltas, e a tela de resultados só abre depois que os seis corredores terminam. Se você chegar antes, pode continuar pilotando; o painel mostra “Chegou em Xº!” e quem já cruzou a linha. A pausa continua valendo enquanto a prova não acaba. Se algum kart ficar parado, ele é recolocado na pista. Como limite de segurança, se ainda houver corredores na pista 60 segundos após a chegada do líder, as posições restantes são estimadas pelo progresso.
+
 ## Controles dos menus
 
 - **Título:** o foco começa em **Jogar**; use ↑/↓ para percorrer as ações e opções. Em uma opção, ←/→ altera o valor e ↑/↓ sai dela. Enter ou Espaço em Jogar abre a escolha de personagem.
 - **Personagem:** o foco começa em **Correr**; as setas laterais escolhem o monstro, ↑/↓ mudam o foco (incluindo as configurações) e Enter/Espaço inicia a corrida.
 - **Pausa e resultados:** ↑/↓ percorrem as ações, Enter/Espaço confirma e o foco começa em **Continuar** ou **Correr de novo**.
 - **Esc:** voltar ou fechar a tela atual.
-
-Os menus cabem na tela, sem precisar rolar a página, nos tamanhos comuns de computador e no celular deitado.
 
 ## Opções
 

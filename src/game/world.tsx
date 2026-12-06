@@ -1,8 +1,10 @@
 import { useLayoutEffect, useMemo, useRef } from 'react';
-import { useFrame, useThree } from '@react-three/fiber';
+import { useThree } from '@react-three/fiber';
+import { useFrame } from '@react-three/fiber';
 import { Stars } from '@react-three/drei';
 import * as THREE from 'three';
 import { trackPoint } from './engine';
+import { trackVisualWidths } from './track-visuals';
 import { StaticScenery } from './StaticScenery';
 
 export const HALF = 7.5;
@@ -63,7 +65,7 @@ function rng(seed: number) {
 }
 
 type V3 = [number, number, number];
-function strip(samples: S[], f0: (s: S) => V3, f1: (s: S) => V3, color?: (i: number) => THREE.Color, repeat: [number, number] = [1, 1]) {
+function strip(samples: S[], f0: (s: S, i: number) => V3, f1: (s: S, i: number) => V3, color?: (i: number) => THREE.Color, repeat: [number, number] = [1, 1]) {
   const n = samples.length;
   const pos: number[] = [];
   const col: number[] = [];
@@ -71,7 +73,7 @@ function strip(samples: S[], f0: (s: S) => V3, f1: (s: S) => V3, color?: (i: num
   const idx: number[] = [];
   for (let i = 0; i <= n; i++) {
     const s = samples[i % n];
-    pos.push(...f0(s), ...f1(s));
+    pos.push(...f0(s, i % n), ...f1(s, i % n));
     const u = i / n * repeat[0];
     uv.push(u, 0, u, repeat[1]);
     if (color) { const c = color(i); col.push(c.r, c.g, c.b, c.r, c.g, c.b); }
@@ -153,7 +155,16 @@ function Track({ textures }: { textures: RetroTextures }) {
   const td = getTrackData();
   const geos = useMemo(() => {
     const { samples, groundY } = td;
-    const road = strip(samples, s => lat(s, HALF, 0.02), s => lat(s, -HALF, 0.02), undefined, [20, 5]);
+    const widths = samples.map((sample, i) => trackVisualWidths(
+      samples[(i - 1 + samples.length) % samples.length],
+      sample,
+      samples[(i + 1) % samples.length],
+      HALF,
+    ));
+    const road = strip(samples,
+      (s, i) => lat(s, widths[i].positiveRoadHalf, 0.02),
+      (s, i) => lat(s, -widths[i].negativeRoadHalf, 0.02),
+      undefined, [20, 5]);
     const roadCol = new THREE.Color('#171923');
     const dash = new THREE.Color('#d9c9ef');
     const center = strip(samples, s => lat(s, 0.16, 0.05), s => lat(s, -0.16, 0.05), i => (Math.floor(i / 5) % 2 ? dash : roadCol));
@@ -166,10 +177,18 @@ function Track({ textures }: { textures: RetroTextures }) {
       return Math.abs(Math.atan2(Math.sin(after - before), Math.cos(after - before))) > 0.00015;
     };
     const curbC = (i: number) => !inCurve(i) ? curbDark : Math.floor(i / 3) % 2 ? orange : purple;
-    const curbL = strip(samples, s => lat(s, HALF + 0.9, 0.09), s => lat(s, HALF - 0.1, 0.09), curbC);
-    const curbR = strip(samples, s => lat(s, -HALF + 0.1, 0.09), s => lat(s, -HALF - 0.9, 0.09), curbC);
-    const skirtL = strip(samples, s => lat(s, HALF + 0.9, 0.09), s => [...lat(s, HALF + 0.9)].map((v, k) => (k === 1 ? groundY : v)) as V3);
-    const skirtR = strip(samples, s => lat(s, -HALF - 0.9, 0.09), s => [...lat(s, -HALF - 0.9)].map((v, k) => (k === 1 ? groundY : v)) as V3);
+    const curbL = strip(samples,
+      (s, i) => lat(s, widths[i].positiveRoadHalf - 0.1 + widths[i].positiveCurbWidth, 0.09),
+      (s, i) => lat(s, widths[i].positiveRoadHalf - 0.1, 0.09), curbC);
+    const curbR = strip(samples,
+      (s, i) => lat(s, -widths[i].negativeRoadHalf + 0.1, 0.09),
+      (s, i) => lat(s, -widths[i].negativeRoadHalf + 0.1 - widths[i].negativeCurbWidth, 0.09), curbC);
+    const skirtL = strip(samples,
+      (s, i) => lat(s, widths[i].positiveRoadHalf - 0.1 + widths[i].positiveCurbWidth, 0.09),
+      (s, i) => [...lat(s, widths[i].positiveRoadHalf - 0.1 + widths[i].positiveCurbWidth)].map((v, k) => (k === 1 ? groundY : v)) as V3);
+    const skirtR = strip(samples,
+      (s, i) => lat(s, -widths[i].negativeRoadHalf + 0.1 - widths[i].negativeCurbWidth, 0.09),
+      (s, i) => [...lat(s, -widths[i].negativeRoadHalf + 0.1 - widths[i].negativeCurbWidth)].map((v, k) => (k === 1 ? groundY : v)) as V3);
     return { road, center, curbL, curbR, skirtL, skirtR };
   }, [td]);
 
